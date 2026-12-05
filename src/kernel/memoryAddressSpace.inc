@@ -448,15 +448,13 @@ private:
 // themselves.
 class GuestAddressSpace {
 public:
-	explicit GuestAddressSpace(uint64_t backing_size, bool reserve_now = true) {
+	explicit GuestAddressSpace(uint64_t backing_size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		SYSTEM_INFO info {};
 		GetSystemInfo(&info);
 		m_granularity = info.dwAllocationGranularity;
 #endif
-		if (reserve_now) {
-			ReserveGuestRegions();
-		}
+		ReserveGuestRegions();
 		m_backing = new GuestBackingStore(backing_size);
 	}
 
@@ -698,11 +696,6 @@ public:
 		AddFreeUnlocked(vaddr, size);
 		return true;
 	}
-
-	// Public entry point for the deferred reservation flow: reserves the guest address space
-	// after the host GPU driver had its chance to claim the low 1 TiB for device creation
-	// (VK_NVX_binary_import requires the driver to find a large contiguous range).
-	void ReserveNow() { ReserveGuestRegions(); }
 
 	bool SelfTest() {
 		auto addr = FindFreeAligned(HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_MANAGED_MAX + 1u,
