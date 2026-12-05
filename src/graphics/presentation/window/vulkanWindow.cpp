@@ -469,6 +469,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!fsr || !add(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
 	}
+	// Optional extensions a runtime or upscaler appends (NGX names the legacy
+	// NVX_* imports in its static required list; some drivers reject enabling
+	// them). Keep the base set intact so it can be restored on retry.
+	const auto optional_extensions_start = device_extensions.size();
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
 	physical_device.getFeatures2(&supported2);
@@ -708,8 +712,27 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		LOGF("Vulkan device extension: %s\n", ext);
 	}
 	vk::Device device = nullptr;
-	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
-	                     "vkCreateDevice");
+	vk::Result result   = physical_device.createDevice(&create.get(), nullptr, &device);
+	// A driver can refuse the optional extensions (NGX's static list still names
+	// the legacy NVX_* imports). Drop them and retry once so the game boots; DLSS
+	// stays off and PSSR scales linearly, matching the DLSS loader's fallback.
+	if (result != vk::Result::eSuccess && device_extensions.size() > optional_extensions_start) {
+		std::string dropped;
+		for (auto it = device_extensions.begin() + optional_extensions_start;
+		     it != device_extensions.end(); ++it) {
+			dropped += ' ';
+			dropped += *it;
+		}
+		device_extensions.resize(optional_extensions_start);
+		auto& create_info_ref = create.get();
+		create_info_ref.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
+		create_info_ref.ppEnabledExtensionNames = device_extensions.data();
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "WARNING: vkCreateDevice failed ({}); retrying without the optional extensions:{}\n",
+		    vk::to_string(result).c_str(), dropped));
+		result = physical_device.createDevice(&create.get(), nullptr, &device);
+	}
+	RequireVulkanSuccess(result, "vkCreateDevice");
 	return device;
 }
 
