@@ -74,6 +74,11 @@ void Initialize() {
 	auto height = Config::GetScreenHeight();
 
 	auto& presenter = WindowInit(width, height);
+	// The Vulkan device (and NGX/DLSS) exists now: claim the guest address space before
+	// the first guest mapping (AgcDriver::Initialize maps its DMEM at a fixed guest
+	// address). Reserving before device creation makes the NVIDIA driver refuse
+	// VK_NVX_binary_import.
+	LibKernel::Memory::ReserveGuestAddressSpace();
 	auto& video_out = VideoOut::VideoOutInit(width, height, presenter);
 	g_renderer      = &presenter.Renderer();
 	g_renderer->InitializeGpu(&video_out);

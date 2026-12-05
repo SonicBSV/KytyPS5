@@ -112,10 +112,6 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Libs::Controller::Lifecycle>();
 	subsystems.Initialize<Libs::Audio::Lifecycle>();
 	subsystems.Initialize<Libs::Graphics::Lifecycle>();
-	// The Vulkan device now exists; let the guest address space claim the low 1 TiB so
-	// guest mappings work as before, and so the host driver had the whole space free
-	// for its own device-creation reservations.
-	Libs::LibKernel::Memory::ReserveGuestAddressSpace();
 }
 
 static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = false,
