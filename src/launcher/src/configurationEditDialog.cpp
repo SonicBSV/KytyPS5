@@ -96,6 +96,8 @@ const QStringList CONSOLE_LANGUAGE_NAMES = {
     "Ukrainian",
 };
 
+static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, bool global_settings);
+
 static QString NormalizeGameDirectory(const QString& dir) {
 	const auto trimmed = dir.trimmed();
 	if (trimmed.isEmpty()) {
@@ -171,9 +173,37 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 		m_ui->pssrLayout->setRowVisible(0, pro);
 		m_ui->pssrLayout->setRowVisible(1, pro && upscaler == Configuration::PssrUpscaler::DLSS);
 		m_ui->pssrLayout->setRowVisible(2, pro && upscaler == Configuration::PssrUpscaler::FSR);
+		m_ui->pssrLayout->setRowVisible(3, pro && upscaler == Configuration::PssrUpscaler::DLSS);
 	};
 	connect(m_ui->checkBox_pro, &QCheckBox::toggled, this, show_pssr);
 	connect(m_ui->comboBox_pssr_upscaler, &QComboBox::currentTextChanged, this, show_pssr);
+	connect(m_ui->button_optimize_pc, &QPushButton::clicked, this, [this]() {
+		// Detect this PC and apply the profile to the dialog fields.
+		auto hardware = Hardware::DetectCpuHardware();
+		// GPU: use the selected device name (Auto = first listed device).
+		const auto gpu_index = m_ui->comboBox_gpu->currentIndex() - 1;
+		const auto gpu_name =
+		    gpu_index >= 0 && gpu_index < m_ui->comboBox_gpu->count() - 1
+		        ? m_ui->comboBox_gpu->itemText(gpu_index + 1).toStdString()
+		        : (m_ui->comboBox_gpu->count() > 1
+		               ? m_ui->comboBox_gpu->itemText(1).toStdString()
+		               : std::string {});
+		hardware.gpu_name      = gpu_name;
+		hardware.gpu_vram_bytes = Hardware::EstimateVramBytes(gpu_name);
+		hardware.gpu_class     = Hardware::ClassifyGpu(
+		    gpu_name.find("GeForce") != std::string::npos ||
+		            gpu_name.find("RTX") != std::string::npos ||
+		            gpu_name.find("GTX") != std::string::npos
+		        ? 0x10deu
+		        : (gpu_name.find("Radeon") != std::string::npos ? 0x1002u : 0u),
+		    0, gpu_name);
+		// Capture unsaved dialog edits first so folders/identity survive.
+		UpdateInfo(m_info, *m_ui, m_global_settings);
+		Configuration optimized = m_info;
+		optimized.ApplyOptimizedProfile(hardware);
+		Init(optimized);
+		show_pssr();
+	});
 	connect(m_ui->checkBox_cmd_dump, &QCheckBox::toggled, this,
 	        [this](bool flag) { m_ui->lineEdit_cmd_dump_folder->setEnabled(flag); });
 	connect(m_ui->comboBox_printf_direction, &QComboBox::currentTextChanged, this,
@@ -333,6 +363,16 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_pro->setChecked(info.pro_enabled);
 	ListInit(m_ui->comboBox_pssr_upscaler, info.pssr_upscaler);
 	m_ui->lineEdit_dlss_folder->setText(info.dlss_folder);
+	{
+		auto* preset = m_ui->comboBox_dlss_preset;
+		preset->clear();
+		preset->addItem(tr("Default (model)"), 0);
+		for (int letter = 0; letter < 15; letter++) {
+			preset->addItem(QString(QChar('A' + letter)), letter + 1);
+		}
+		const int saved = qBound(0, info.dlss_preset, 15);
+		preset->setCurrentIndex(preset->findData(saved));
+	}
 	m_ui->lineEdit_fsr_folder->setText(info.fsr_folder);
 	m_ui->checkBox_amd_cpu->setChecked(info.amd_cpu_enabled);
 	m_ui->checkBox_guest_tsc->setChecked(info.guest_tsc_enabled);
@@ -585,6 +625,7 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.pssr_upscaler =
 	    TextToEnum<Configuration::PssrUpscaler>(ui.comboBox_pssr_upscaler->currentText());
 	info.dlss_folder               = ui.lineEdit_dlss_folder->text();
+	info.dlss_preset               = ui.comboBox_dlss_preset->currentData().toInt();
 	info.fsr_folder                = ui.lineEdit_fsr_folder->text();
 	info.amd_cpu_enabled           = ui.checkBox_amd_cpu->isChecked();
 	info.guest_tsc_enabled         = ui.checkBox_guest_tsc->isChecked();

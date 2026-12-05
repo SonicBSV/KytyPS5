@@ -1015,6 +1015,26 @@ void WindowContext::CreateVulkan() {
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
 	}
+	{
+		// VRAM budget hint: on 8 GB cards (RTX 2080 Super) a 4K window only
+		// adds a downscale pass over the game's Pro path. Recommend the
+		// optimized profile instead of failing.
+		uint64_t vram = 0;
+		for (uint32_t i = 0; i < graphic_ctx.physical_device_memory_properties.memoryHeapCount;
+		     i++) {
+			const auto& heap = graphic_ctx.physical_device_memory_properties.memoryHeaps[i];
+			if (static_cast<bool>(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+				vram += heap.size;
+			}
+		}
+		LOGF("Vulkan VRAM budget: %llu MB\n", static_cast<unsigned long long>(vram / (1024 * 1024)));
+		if (vram != 0 && vram <= 8ull * 1024 * 1024 * 1024 &&
+		    (Config::GetScreenWidth() > 2560 || Config::GetScreenHeight() > 1440)) {
+			Log::WriteToConsoleAndLog(
+			    "WARNING: output resolution exceeds 1440p on an 8 GB GPU; expect VRAM pressure "
+			    "and a wasted downscale pass. Use 1920x1080 (or 2560x1440).\n");
+		}
+	}
 
 	render_context = std::make_unique<RenderContext>(graphic_ctx);
 	LibKernel::Memory::InstallGpuResources(render_context.get());

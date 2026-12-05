@@ -64,6 +64,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(pro_enabled);
 	KYTY_CFG_SET(pssr_upscaler);
 	KYTY_CFG_SET(dlss_folder);
+	KYTY_CFG_SET(dlss_preset);
 	KYTY_CFG_SET(fsr_folder);
 	KYTY_CFG_SET(amd_cpu_enabled);
 	KYTY_CFG_SET(guest_tsc_enabled);
@@ -132,6 +133,10 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(guest_tsc_enabled);
 	KYTY_CFG_GET(pssr_upscaler);
 	KYTY_CFG_GET(dlss_folder);
+	KYTY_CFG_GET(dlss_preset);
+	if (dlss_preset < 0 || dlss_preset > 15) {
+		dlss_preset = 0;
+	}
 	KYTY_CFG_GET(fsr_folder);
 	pro_enabled     = s.value("pro_enabled", false).toBool();
 	amd_cpu_enabled = s.value("amd_cpu_enabled", false).toBool();
@@ -201,6 +206,9 @@ bool Configuration::SetGameSettings(const QJsonObject& settings, QString& error)
 	if (flush_draws < 0) {
 		return fail(tr("Draws per GPU submit must be 0 or greater."));
 	}
+	if (dlss_preset < 0 || dlss_preset > 15) {
+		return fail(tr("DLSS preset must be between 0 (default) and 15 (O)."));
+	}
 	if (trophy_duration_seconds < 5 || trophy_duration_seconds > 10) {
 		return fail(tr("Trophy notification duration must be between 5 and 10 seconds."));
 	}
@@ -211,4 +219,38 @@ bool Configuration::SetGameSettings(const QJsonObject& settings, QString& error)
 	}
 
 	return true;
+}
+
+void Configuration::ApplyOptimizedProfile(const Hardware::HardwareInfo& hardware) {
+	// Single source of truth: run the emulator-core profile, then map the
+	// result back onto the launcher fields. Folders and identity are not
+	// touched by the profile, so they are not copied here.
+	Config::ConfigOptions cfg;
+	Hardware::ApplyOptimizedProfile(cfg, hardware);
+
+	screen_resolution = QStringLiteral("%1x%2").arg(cfg.screen_width).arg(cfg.screen_height);
+	switch (cfg.present_mode) {
+		case Config::PresentMode::Fifo: present_mode = PresentMode::Fifo; break;
+		case Config::PresentMode::Mailbox: present_mode = PresentMode::Mailbox; break;
+		case Config::PresentMode::Immediate: present_mode = PresentMode::Immediate; break;
+	}
+	pro_enabled = cfg.pro_enabled;
+	switch (cfg.pssr_upscaler) {
+		case Config::PssrUpscaler::Linear: pssr_upscaler = PssrUpscaler::Linear; break;
+		case Config::PssrUpscaler::DLSS: pssr_upscaler = PssrUpscaler::DLSS; break;
+		case Config::PssrUpscaler::FSR: pssr_upscaler = PssrUpscaler::FSR; break;
+	}
+	dlss_preset                 = static_cast<int>(cfg.dlss_preset);
+	relaxed_shader_float        = cfg.relaxed_shader_float;
+	shader_cache_enabled        = cfg.shader_cache_enabled;
+	tessellation_enabled        = cfg.tessellation_enabled;
+	occlusion_queries_enabled   = cfg.occlusion_queries_enabled;
+	native_rt                   = cfg.native_rt;
+	amd_cpu_enabled             = cfg.amd_cpu_enabled;
+	guest_tsc_enabled           = cfg.guest_tsc_enabled;
+	fullscreen_enabled          = cfg.fullscreen_enabled;
+	perf_overlay_enabled        = cfg.perf_overlay_enabled;
+	vulkan_validation_enabled   = cfg.vulkan_validation_enabled;
+	shader_validation_enabled   = cfg.shader_validation_enabled;
+	vblank_frequency            = static_cast<int>(cfg.vblank_frequency);
 }
