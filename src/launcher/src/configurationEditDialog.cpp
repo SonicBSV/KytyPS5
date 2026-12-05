@@ -177,7 +177,7 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 	};
 	connect(m_ui->checkBox_pro, &QCheckBox::toggled, this, show_pssr);
 	connect(m_ui->comboBox_pssr_upscaler, &QComboBox::currentTextChanged, this, show_pssr);
-	connect(m_ui->button_optimize_pc, &QPushButton::clicked, this, [this]() {
+	connect(m_ui->button_optimize_pc, &QPushButton::clicked, this, [this, show_pssr]() {
 		// Detect this PC and apply the profile to the dialog fields.
 		auto hardware = Hardware::DetectCpuHardware();
 		// GPU: use the selected device name (Auto = first listed device).
@@ -198,10 +198,10 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 		        : (gpu_name.find("Radeon") != std::string::npos ? 0x1002u : 0u),
 		    0, gpu_name);
 		// Capture unsaved dialog edits first so folders/identity survive.
+		// m_info is owned by the caller and discarded on Cancel, so this is safe.
 		UpdateInfo(m_info, *m_ui, m_global_settings);
-		Configuration optimized = m_info;
-		optimized.ApplyOptimizedProfile(hardware);
-		Init(optimized);
+		m_info.ApplyOptimizedProfile(hardware);
+		Init(m_info);
 		show_pssr();
 	});
 	connect(m_ui->checkBox_cmd_dump, &QCheckBox::toggled, this,
