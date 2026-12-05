@@ -760,6 +760,7 @@ static std::unique_ptr<FlexibleMemory>    g_flexible_memory;
 static std::unique_ptr<PooledMemory>      g_pooled_memory;
 static std::unique_ptr<VirtualRanges>     g_virtual_ranges;
 static std::unique_ptr<GuestAddressSpace> g_guest_address_space;
+static bool                             g_reservation_done      = false;
 static callback_func_t                    g_alloc_callback        = nullptr;
 static callback_func_t                    g_free_callback         = nullptr;
 static std::atomic<uint64_t>              g_memory_pool_committed = 0;
@@ -954,11 +955,28 @@ void Initialize() {
 	     g_flexible_memory_size / (1024ull * 1024ull),
 	     (g_guest_memory_size - g_flexible_memory_size) / (1024ull * 1024ull));
 
-	g_guest_address_space = std::make_unique<GuestAddressSpace>(PhysicalMemory::TotalSize());
+	// The reservation is deferred until after the graphics subsystem creates its Vulkan
+	// device (see ReserveGuestAddressSpace): reserving the low 1 TiB before vkCreateDevice
+	// makes the NVIDIA driver refuse VK_NVX_binary_import, which NGX needs for DLSS.
+	g_guest_address_space = std::make_unique<GuestAddressSpace>(PhysicalMemory::TotalSize(),
+	                                                            /*reserve_now=*/false);
 	g_physical_memory     = std::make_unique<PhysicalMemory>();
 	g_flexible_memory     = std::make_unique<FlexibleMemory>();
 	g_pooled_memory       = std::make_unique<PooledMemory>();
 	g_virtual_ranges      = std::make_unique<VirtualRanges>();
+	LOGF("\t guest address-space reservation deferred until after device creation\n");
+}
+
+// Reserves the guest address space and runs the reservation self-tests. Emulator::Init calls
+// this once the graphics subsystem has created the Vulkan device so the host GPU driver can
+// claim whatever address space it wants before the PS5 guest owns the low 1 TiB. Nothing may
+// commit guest memory before this point.
+void ReserveGuestAddressSpace() {
+	if (g_reservation_done || g_guest_address_space == nullptr) {
+		return;
+	}
+	g_reservation_done = true;
+	g_guest_address_space->ReserveNow();
 	EXIT_IF(!g_guest_address_space->SelfTest());
 	EXIT_IF(!SelfTestSub64SharedPlaceholderAlias());
 }
