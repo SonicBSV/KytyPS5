@@ -11,6 +11,11 @@ static constexpr uint64_t HOST_SYSTEM_RESERVED_MAX = 0x0fffffffffull;
 static constexpr uint64_t HOST_USER_MIN            = 0x1000000000ull;
 #endif
 static constexpr uint64_t HOST_USER_MAX = 0xfbffffffffull;
+// NGX (DLSS) interop asks for a large contiguous chunk below 1 TiB when the device
+// is created with VK_NVX_binary_import. Keep the top 64 GiB of the user range
+// unreserved so the driver always finds it; PS5 guests never map addresses this high.
+static constexpr uint64_t DRIVER_HEADROOM  = 0x1000000000ull;
+static constexpr uint64_t HOST_RESERVE_END = HOST_USER_MAX + 1u - DRIVER_HEADROOM;
 
 static bool GuestFreeRangeContains(uint64_t base, uint64_t range_size, uint64_t candidate,
                                    uint64_t size) {
@@ -878,7 +883,7 @@ private:
 	void ReserveGuestRegions() {
 		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
-		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
+		    {HOST_USER_MIN, HOST_RESERVE_END},
 		    {kExtendedMemoryBase, kExtendedMemoryBase + kExtendedMemorySize},
 		}};
 

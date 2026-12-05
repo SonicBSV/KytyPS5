@@ -301,11 +301,17 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	g_device      = static_cast<VkDevice>(graphics.device);
 	int available = 0;
 	int status    = 0;
-	if (!Succeeded(g_api.capabilities(&g_capabilities)) ||
-	    !Succeeded(g_capabilities->Get("SuperSampling.Available", &available)) || available == 0) {
-		if (g_capabilities != nullptr) {
-			(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
-		}
+	if (!Succeeded(g_api.capabilities(&g_capabilities))) {
+		LOGF("DLSS: NVSDK_NGX_VULKAN_GetCapabilityParameters failed\n");
+		Warn("NGX capability parameters could not be queried");
+		Shutdown();
+		return;
+	}
+	const bool get_ok = Succeeded(g_capabilities->Get("SuperSampling.Available", &available));
+	if (!get_ok || available == 0) {
+		(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
+		LOGF("DLSS: SuperSampling.Available query %s, value %d, FeatureInitResult 0x%08x\n",
+		     get_ok ? "ok" : "failed", available, static_cast<uint32_t>(status));
 		Warn(fmt::format("super resolution is unavailable (0x{:08x}); check the model in {}",
 		                 static_cast<uint32_t>(status), folder));
 		Shutdown();
