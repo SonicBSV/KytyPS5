@@ -714,23 +714,44 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	vk::Device device = nullptr;
 	vk::Result result   = physical_device.createDevice(&create.get(), nullptr, &device);
 	// A driver can refuse the optional extensions (NGX's static list still names
-	// the legacy NVX_* imports). Drop them and retry once so the game boots; DLSS
-	// stays off and PSSR scales linearly, matching the DLSS loader's fallback.
+	// the legacy NVX_* imports). Find the most complete set the driver accepts:
+	// probe the optional extensions one at a time and keep the ones that pass, so
+	// the game boots with everything the driver tolerates. Any extension that
+	// NGX strictly needs will make super resolution unavailable, and PSSR scales
+	// linearly (the DLSS loader's usual fallback).
 	if (result != vk::Result::eSuccess && device_extensions.size() > optional_extensions_start) {
-		std::string dropped;
-		for (auto it = device_extensions.begin() + optional_extensions_start;
-		     it != device_extensions.end(); ++it) {
-			dropped += ' ';
-			dropped += *it;
-		}
+		const auto optional = std::vector<const char*>(
+		    device_extensions.begin() + optional_extensions_start, device_extensions.end());
 		device_extensions.resize(optional_extensions_start);
-		auto& create_info_ref = create.get();
-		create_info_ref.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
-		create_info_ref.ppEnabledExtensionNames = device_extensions.data();
+		auto& info = create.get();
+		for (const char* ext: optional) {
+			device_extensions.push_back(ext);
+			if (device != nullptr) {
+				device.destroy(nullptr);
+				device = nullptr;
+			}
+			info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
+			info.ppEnabledExtensionNames = device_extensions.data();
+			result                       = physical_device.createDevice(&create.get(), nullptr, &device);
+			if (result != vk::Result::eSuccess) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "WARNING: vkCreateDevice rejected optional extension {}; continuing without it.\n",
+				    ext));
+				device_extensions.pop_back();
+				device = nullptr;
+			}
+		}
+		// One final creation with the surviving subset.
+		if (device != nullptr) {
+			device.destroy(nullptr);
+			device = nullptr;
+		}
+		info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
+		info.ppEnabledExtensionNames = device_extensions.data();
+		result                       = physical_device.createDevice(&create.get(), nullptr, &device);
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "WARNING: vkCreateDevice failed ({}); retrying without the optional extensions:{}\n",
-		    vk::to_string(result).c_str(), dropped));
-		result = physical_device.createDevice(&create.get(), nullptr, &device);
+		    "WARNING: vkCreateDevice rejected the full optional extension set; continuing with {} of {} optional extension(s).\n",
+		    device_extensions.size() - optional_extensions_start, optional.size()));
 	}
 	RequireVulkanSuccess(result, "vkCreateDevice");
 	return device;
