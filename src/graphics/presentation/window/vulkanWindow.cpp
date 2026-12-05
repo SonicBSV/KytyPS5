@@ -702,6 +702,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
 	}
 
+	// Log the exact device extension set right before creation so a driver-side
+	// failure (vkCreateDevice) can be matched against the list the ICD received.
+	for (const char* ext: device_extensions) {
+		LOGF("Vulkan device extension: %s\n", ext);
+	}
 	vk::Device device = nullptr;
 	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
 	                     "vkCreateDevice");
@@ -888,6 +893,11 @@ void WindowContext::CreateVulkan() {
 	VulkanGetExtensions(r);
 	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
 	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
+	// The appends above are silent, so log the final instance list: a driver
+	// rejecting vkCreateInstance/vkCreateDevice otherwise has no visible cause.
+	for (const char* ext: r.required_extensions) {
+		LOGF("Vulkan final instance extension: %s\n", ext);
+	}
 	VulkanCheckInstanceVersion();
 
 	const vk::ApplicationInfo app_info {.pApplicationName   = "Kyty",
