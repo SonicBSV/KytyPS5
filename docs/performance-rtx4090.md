@@ -28,6 +28,9 @@ hardware, and it is what this profile reproduces:
   SDK (DLSS on Ada; FSR if your system lacks DLSS models; XeSS is not
   supported by this build). DLSS needs the model folder; without it the
   game falls back to plain linear upscaling.
+  Fetch the Linux model with `packaging/download-dlss-linux.sh` (see
+  `docs/performance-rtx2080s.md` for why the file is not bundled in the
+  repo or in release tarballs — NVIDIA RTX SDKs LICENSE).
 - **Window 3840x2160, Mailbox, vblank 60** — like a 4K TV with a 60 Hz
   game. FHD reporting is **off** (it is a no-op at 2160p anyway).
 - **Relaxed shader float + shader cache** — same cheap wins as on Turing.

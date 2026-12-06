@@ -71,19 +71,30 @@ You will see exactly one of these:
 
 The model folder must contain the Linux NGX DLSS model
 `libnvidia-ngx-dlss.so.*`. NVIDIA publishes it officially in its DLSS
-repository on GitHub — no developer account required:
+repository on GitHub — no developer account required. Easiest path: run
+the bundled helper on your machine (it downloads straight from NVIDIA,
+verifies the payload, and prints the sha256):
 
-- Repo: https://github.com/NVIDIA/DLSS (releases, e.g. v310.9.16,
-  published 2026-10-16), path `lib/Linux_x86_64/rel/`.
-- Direct file (v310.9.16, 59 MB):
-  `https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16`
+    packaging/download-dlss-linux.sh            # installs to ~/.local/share/kytyps5/dlss
+    packaging/download-dlss-linux.sh /mnt/storage/DLSS-Models
+    packaging/download-dlss-linux.sh /mnt/storage/DLSS-Models 310.5.3   # older model if NGX refuses the latest
 
-Commands for the CachyOS machine (the sandbox used for this repo cannot
-fetch raw.githubusercontent.com, so run these locally):
+Manual equivalent (the sandbox used for this repo cannot fetch
+raw.githubusercontent.com, so run these locally):
 
     cd /mnt/storage/DLSS-Models
     wget https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16
     chmod +x libnvidia-ngx-dlss.so.310.9.16
+
+The model is deliberately NOT committed to this repository or bundled in
+release tarballs: the NVIDIA RTX SDKs LICENSE (LICENSE.txt in the DLSS
+repo) only allows distribution of SDK materials incorporated into a
+software application under its terms (section 1(c)), forbids
+redistributing it as a stand-alone product (section 4(b)) and forbids
+using it in a way that makes it subject to an open source license
+(section 4(e)). Downloading it on your own machine with your acceptance
+of that license is the supported path — the same way NVIDIA's own Linux
+guide sets it up.
 
 Notes:
 
