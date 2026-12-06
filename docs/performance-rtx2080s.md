@@ -49,6 +49,38 @@ model (`nvngx_dlss.dll` on Windows / `libnvidia-ngx-dlss.so.*` on Linux).
 Set it as **DLSS model folder**. If missing or unsupported, DLSS init fails
 cleanly and the game falls back to linear upscaling.
 
+## Making DLSS actually work on this machine (Linux)
+
+The 2080S game config already sets Pro + DLSS + preset K. On Linux, Kyty
+loads the driver's `libnvidia-ngx.so.1` and then asks NGX for the
+folder's models. If any step fails it silently falls back to plain linear
+upscaling. Diagnose instead of guessing — run once and send these lines:
+
+    grep -iE 'dlss|ngx' <full log>
+
+You will see exactly one of these:
+
+- `DLSS: NVSDK_NGX_VULKAN_GetCapabilityParameters failed` — NGX core is
+  present but refused capabilities (driver/NGX mismatch).
+- `DLSS: SuperSampling.Available query ..., value 0, FeatureInitResult 0x...`
+  — NGX works but the **model folder** is wrong for this driver/NGX. The
+  `FeatureInitResult` hex tells why (model not found / engine mismatch /
+  driver too old). Point **DLSS model folder** at a folder with the
+  *Linux* DLSS model matching your driver's NGX (not a Windows
+  `nvngx_dlss.dll`), or leave the folder empty (disables DLSS cleanly).
+- `DLSS: upscaling PSSR with the model in ...` — it works.
+
+FSR is the fallback that needs no NVIDIA anything: point **FSR model
+folder** at a folder containing AMD's FidelityFX SDK Vulkan binaries
+`amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll`
+(download the FidelityFX SDK; drop the two DLLs in a folder). Any GPU runs
+it, including this Turing card. XeSS is not supported by this build.
+
+With DLSS or FSR on the Pro path, UFC 5/6 render their Pro-tier internal
+resolution (well above 720p) and the upscaler reconstructs 1920x1080 —
+this is the same class of path the PS5 Pro uses, and it is both faster
+and better-looking than the game's own base-PS5 performance tier.
+
 ## UFC 5 / UFC 6 ready configs
 
 `docs/game-configs/ufc-rtx2080s.json` ships entries for:
