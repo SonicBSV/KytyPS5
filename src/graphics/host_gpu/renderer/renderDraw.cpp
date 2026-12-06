@@ -1019,13 +1019,28 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	const auto rect = calc_final_scissor(hw.GetScreenViewport(), hw.GetScanModeControl(),
 	                                    {rendering.width, rendering.height}, 0);
 	if (rect.right > rect.left && rect.bottom > rect.top) {
+		// The cached depth/color backings can be smaller than the scissor when the guest
+		// resizes targets (dynamic resolution); never read or write outside the smaller image.
+		const int bound_width = std::min<int>(
+		    static_cast<int>(std::min(source.backing.extent.width,
+		                              destination.backing.extent.width)),
+		    rect.right);
+		const int bound_height = std::min<int>(
+		    static_cast<int>(std::min(source.backing.extent.height,
+		                              destination.backing.extent.height)),
+		    rect.bottom);
+		const int copy_width   = std::max(0, bound_width - rect.left);
+		const int copy_height  = std::max(0, bound_height - rect.top);
+		if (copy_width == 0 || copy_height == 0) {
+			return true;
+		}
 		const vk::ImageCopy region {
 		    {vk::ImageAspectFlagBits::eDepth, depth.desc.view_info.base_level,
 		     depth.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
 		    {vk::ImageAspectFlagBits::eColor, color.desc.view_info.base_level,
 		     color.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
-		    {static_cast<uint32_t>(rect.right - rect.left),
-		     static_cast<uint32_t>(rect.bottom - rect.top), 1}};
+		    {static_cast<uint32_t>(copy_width),
+		     static_cast<uint32_t>(copy_height), 1}};
 		buffer.EndRendering();
 		const auto command = buffer.Handle();
 		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
