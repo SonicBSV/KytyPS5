@@ -469,6 +469,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!fsr || !add(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
 	}
+	// Optional extensions a runtime or upscaler appends (NGX names the legacy
+	// NVX_* imports in its static required list; some drivers reject enabling
+	// them). Keep the base set intact so it can be restored on retry.
+	const auto optional_extensions_start = device_extensions.size();
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
 	physical_device.getFeatures2(&supported2);
@@ -702,9 +706,54 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
 	}
 
+	// Log the exact device extension set right before creation so a driver-side
+	// failure (vkCreateDevice) can be matched against the list the ICD received.
+	for (const char* ext: device_extensions) {
+		LOGF("Vulkan device extension: %s\n", ext);
+	}
 	vk::Device device = nullptr;
-	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
-	                     "vkCreateDevice");
+	vk::Result result   = physical_device.createDevice(&create.get(), nullptr, &device);
+	// A driver can refuse the optional extensions (NGX's static list still names
+	// the legacy NVX_* imports). Find the most complete set the driver accepts:
+	// probe the optional extensions one at a time and keep the ones that pass, so
+	// the game boots with everything the driver tolerates. Any extension that
+	// NGX strictly needs will make super resolution unavailable, and PSSR scales
+	// linearly (the DLSS loader's usual fallback).
+	if (result != vk::Result::eSuccess && device_extensions.size() > optional_extensions_start) {
+		const auto optional = std::vector<const char*>(
+		    device_extensions.begin() + optional_extensions_start, device_extensions.end());
+		device_extensions.resize(optional_extensions_start);
+		auto& info = create.get();
+		for (const char* ext: optional) {
+			device_extensions.push_back(ext);
+			if (device != nullptr) {
+				device.destroy(nullptr);
+				device = nullptr;
+			}
+			info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
+			info.ppEnabledExtensionNames = device_extensions.data();
+			result                       = physical_device.createDevice(&create.get(), nullptr, &device);
+			if (result != vk::Result::eSuccess) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "WARNING: vkCreateDevice rejected optional extension {}; continuing without it.\n",
+				    ext));
+				device_extensions.pop_back();
+				device = nullptr;
+			}
+		}
+		// One final creation with the surviving subset.
+		if (device != nullptr) {
+			device.destroy(nullptr);
+			device = nullptr;
+		}
+		info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
+		info.ppEnabledExtensionNames = device_extensions.data();
+		result                       = physical_device.createDevice(&create.get(), nullptr, &device);
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "WARNING: vkCreateDevice rejected the full optional extension set; continuing with {} of {} optional extension(s).\n",
+		    device_extensions.size() - optional_extensions_start, optional.size()));
+	}
+	RequireVulkanSuccess(result, "vkCreateDevice");
 	return device;
 }
 
@@ -888,6 +937,11 @@ void WindowContext::CreateVulkan() {
 	VulkanGetExtensions(r);
 	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
 	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
+	// The appends above are silent, so log the final instance list: a driver
+	// rejecting vkCreateInstance/vkCreateDevice otherwise has no visible cause.
+	for (const char* ext: r.required_extensions) {
+		LOGF("Vulkan final instance extension: %s\n", ext);
+	}
 	VulkanCheckInstanceVersion();
 
 	const vk::ApplicationInfo app_info {.pApplicationName   = "Kyty",
@@ -1014,6 +1068,26 @@ void WindowContext::CreateVulkan() {
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
+	}
+	{
+		// VRAM budget hint: on 8 GB cards (RTX 2080 Super) a 4K window only
+		// adds a downscale pass over the game's Pro path. Recommend the
+		// optimized profile instead of failing.
+		uint64_t vram = 0;
+		for (uint32_t i = 0; i < graphic_ctx.physical_device_memory_properties.memoryHeapCount;
+		     i++) {
+			const auto& heap = graphic_ctx.physical_device_memory_properties.memoryHeaps[i];
+			if (static_cast<bool>(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+				vram += heap.size;
+			}
+		}
+		LOGF("Vulkan VRAM budget: %llu MB\n", static_cast<unsigned long long>(vram / (1024 * 1024)));
+		if (vram != 0 && vram <= 8ull * 1024 * 1024 * 1024 &&
+		    (Config::GetScreenWidth() > 2560 || Config::GetScreenHeight() > 1440)) {
+			Log::WriteToConsoleAndLog(
+			    "WARNING: output resolution exceeds 1440p on an 8 GB GPU; expect VRAM pressure "
+			    "and a wasted downscale pass. Use 1920x1080 (or 2560x1440).\n");
+		}
 	}
 
 	render_context = std::make_unique<RenderContext>(graphic_ctx);

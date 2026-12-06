@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 
+#include "common/hardwareProfile.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -65,6 +66,8 @@ Api               g_api {};
 VkDevice          g_device       = nullptr;
 Parameter*        g_capabilities = nullptr;
 Parameter*        g_parameters   = nullptr;
+Hardware::GpuClass g_gpu_class     = Hardware::GpuClass::Unknown;
+bool               g_preset_logged = false;
 
 bool Succeeded(Result result) {
 	return (static_cast<uint32_t>(result) & 0xfff00000u) != 0xbad00000u;
@@ -272,6 +275,14 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	if (g_module == nullptr) {
 		return;
 	}
+	// Remember the GPU class so Turing/Ampere cards without FP8 tensor cores
+	// get preset K instead of the model default (presets L/M are 12-30%
+	// slower there). An explicit --dlss-preset always wins.
+	const auto& raw_name = graphics.physical_device_properties.deviceName;
+	const auto  name_end = std::find(raw_name.begin(), raw_name.end(), '\0');
+	g_gpu_class          = Hardware::ClassifyGpu(graphics.physical_device_properties.vendorID,
+	                                    graphics.physical_device_properties.deviceID,
+	                                    std::string(raw_name.begin(), name_end));
 	// Static, since NGX may keep these pointers.
 	static const std::wstring      path = Config::GetDlssFolder().wstring();
 	static const wchar_t* const    paths[] {path.c_str()};
@@ -290,11 +301,17 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	g_device      = static_cast<VkDevice>(graphics.device);
 	int available = 0;
 	int status    = 0;
-	if (!Succeeded(g_api.capabilities(&g_capabilities)) ||
-	    !Succeeded(g_capabilities->Get("SuperSampling.Available", &available)) || available == 0) {
-		if (g_capabilities != nullptr) {
-			(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
-		}
+	if (!Succeeded(g_api.capabilities(&g_capabilities))) {
+		LOGF("DLSS: NVSDK_NGX_VULKAN_GetCapabilityParameters failed\n");
+		Warn("NGX capability parameters could not be queried");
+		Shutdown();
+		return;
+	}
+	const bool get_ok = Succeeded(g_capabilities->Get("SuperSampling.Available", &available));
+	if (!get_ok || available == 0) {
+		(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
+		LOGF("DLSS: SuperSampling.Available query %s, value %d, FeatureInitResult 0x%08x\n",
+		     get_ok ? "ok" : "failed", available, static_cast<uint32_t>(status));
 		Warn(fmt::format("super resolution is unavailable (0x{:08x}); check the model in {}",
 		                 static_cast<uint32_t>(status), folder));
 		Shutdown();
@@ -309,6 +326,8 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 }
 
 void Shutdown() {
+	g_gpu_class     = Hardware::GpuClass::Unknown;
+	g_preset_logged = false;
 	if (g_parameters != nullptr) {
 		g_api.destroy(g_parameters);
 		g_parameters = nullptr;
@@ -330,7 +349,21 @@ Parameter* Capabilities() {
 }
 
 Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
-	SetCreation(*g_parameters, creation, Config::GetDlssPreset());
+	const auto configured = Config::GetDlssPreset();
+	const auto preset     = Hardware::EffectiveDlssPreset(configured, g_gpu_class);
+	if (!g_preset_logged) {
+		g_preset_logged = true;
+		if (preset != configured) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "DLSS: Turing/Ampere GPU without FP8 tensor cores; using preset K instead of "
+			    "the model default (presets L/M are 12-30% slower here). Set --dlss-preset to "
+			    "override.\n"));
+		} else if (preset != 0) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("DLSS: using preset {} ({} = A)\n", preset, preset - 1));
+		}
+	}
+	SetCreation(*g_parameters, creation, preset);
 	Feature* feature = nullptr;
 	if (const auto result = g_api.create(g_device, static_cast<VkCommandBuffer>(command),
 	                                     SUPER_SAMPLING, g_parameters, &feature);

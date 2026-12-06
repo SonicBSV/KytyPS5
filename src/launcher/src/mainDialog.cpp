@@ -305,6 +305,9 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 		args << "--pssr-upscaler" << EnumToText(info.pssr_upscaler);
 		if (info.pssr_upscaler == Configuration::PssrUpscaler::DLSS) {
 			args << "--dlss-folder" << info.dlss_folder;
+			if (info.dlss_preset >= 1 && info.dlss_preset <= 15) {
+				args << "--dlss-preset" << QString(QChar('A' + info.dlss_preset - 1));
+			}
 		} else if (info.pssr_upscaler == Configuration::PssrUpscaler::FSR) {
 			args << "--fsr-folder" << info.fsr_folder;
 		}

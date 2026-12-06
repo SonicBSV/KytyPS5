@@ -2,6 +2,7 @@
 #define LAUNCHER_INCLUDE_CONFIGURATION_H_
 
 #include "common/emulatorConfig.h"
+#include "common/hardwareProfile.h"
 
 #include <QByteArray>
 #include <QChar>
@@ -158,6 +159,7 @@ public:
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
 	QString                dlss_folder;
+	int                    dlss_preset                 = 0; // 0 is the model default, 1..15 is A..O
 	QString                fsr_folder;
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
@@ -212,6 +214,7 @@ public:
 		pro_enabled                 = other.pro_enabled;
 		pssr_upscaler               = other.pssr_upscaler;
 		dlss_folder                 = other.dlss_folder;
+		dlss_preset                 = other.dlss_preset;
 		fsr_folder                  = other.fsr_folder;
 		amd_cpu_enabled             = other.amd_cpu_enabled;
 		guest_tsc_enabled           = other.guest_tsc_enabled;
@@ -238,6 +241,10 @@ public:
 
 	void WriteSettings(QSettings* s) const;
 	void ReadSettings(QSettings* s);
+
+	// Apply the hardware-aware performance profile (see Hardware::
+	// ApplyOptimizedProfile). Preserves identity, folders and controller.
+	void ApplyOptimizedProfile(const Hardware::HardwareInfo& hardware);
 
 	[[nodiscard]] QVariantMap GameSettings() const;
 	// Call on a temporary configuration: validation can fail after loading values.
