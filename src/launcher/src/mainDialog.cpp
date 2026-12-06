@@ -279,6 +279,7 @@ static QStringList CreateEmulatorArgs(const Configuration& info) {
 	args << "--trophy-duration" << QString::number(info.trophy_duration_seconds);
 	AddFlag(args, info.perf_overlay_enabled, "--perf-overlay");
 	AddFlag(args, info.skip_notice_screen, "--skip-notice-screen");
+	AddFlag(args, info.video_out_fhd, "--video-out-fhd");
 	if (!info.launch_activity.isEmpty()) {
 		args << "--launch-activity" << info.launch_activity;
 	}

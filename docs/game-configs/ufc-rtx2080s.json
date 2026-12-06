@@ -1,6 +1,7 @@
 {
   "PPSA03540": {
     "screen_resolution": "1920x1080",
+    "video_out_fhd": "true",
     "present_mode": "Mailbox",
     "vblank_frequency": "60",
     "pro_enabled": "true",
@@ -21,6 +22,7 @@
   },
   "PPSA03541": {
     "screen_resolution": "1920x1080",
+    "video_out_fhd": "true",
     "present_mode": "Mailbox",
     "vblank_frequency": "60",
     "pro_enabled": "true",
@@ -41,6 +43,7 @@
   },
   "PPSA23566": {
     "screen_resolution": "1920x1080",
+    "video_out_fhd": "true",
     "present_mode": "Mailbox",
     "vblank_frequency": "60",
     "pro_enabled": "true",

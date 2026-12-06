@@ -368,6 +368,12 @@
               <property name="text"><string>Skip boot logos</string></property>
              </widget>
             </item>
+            <item>
+             <widget class="QCheckBox" name="checkBox_video_out_fhd">
+              <property name="toolTip"><string>Report the output as Full HD (1920x1080) to games that pin 4K because param.json lacks the resolution-detection flag. Only applies below 3840x2160; window stays at the configured resolution.</string></property>
+              <property name="text"><string>Report FHD to 4K-pinned games</string></property>
+             </widget>
+            </item>
            </layout>
           </widget>
          </item>
