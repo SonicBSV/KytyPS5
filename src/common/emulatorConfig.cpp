@@ -109,6 +109,10 @@ bool HdrEnabled() {
 	return g_config->hdr_enabled;
 }
 
+bool VideoOutFhdEnabled() {
+	return g_config->video_out_fhd_enabled;
+}
+
 bool HideCursorEnabled() {
 	return g_config->hide_cursor_enabled;
 }
