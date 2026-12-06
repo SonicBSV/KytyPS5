@@ -2203,6 +2203,35 @@ void TestBranchOverMidShaderEndpgm() {
         "direct branch over mid-shader s_endpgm truncated decode");
 }
 
+void TestTrailingPollLoopWithoutEndpgm() {
+  using namespace ShaderRecompiler;
+  // Captured UFC 6 (trinity/DLSS config) compute shader, hash 0x71576779c438bc01:
+  // the function body terminates in a mid-shader s_endpgm at 0x968, reached by a
+  // forward branch from 0x030. Another conditional branch decoded before it jumps
+  // over that s_endpgm into a trailing poll/wait region whose blocks branch back
+  // into the function body, so no s_endpgm terminates the code span; the span ends
+  // with dead v_nop padding (0x00000000) after an unconditional s_branch. Decode
+  // must run to the boundary and the CFG must accept the span instead of aborting
+  // the whole emulation with the boundary or unsupported-v_nop errors.
+  const std::array shader = {
+      EncodeSopp(0x05, 2),    // 0x00 s_cbranch_scc1 -> 0x00 + 4 + 2*4 = 0x0c
+      EncodeSopp(0x01),       // 0x04 s_endpgm (mid-shader, not a branch target)
+      EncodeSopp(0x00),       // 0x08 s_nop
+      EncodeSopp(0x02, 0xfffc), // 0x0c s_branch -> 0x0c + 4 - 16 = 0x00
+      0x00000000u,            // 0x10 v_nop (trailing padding)
+      0x00000000u,            // 0x14 v_nop (trailing padding)
+  };
+  Decoder::Program decoded;
+  Decoder::DecodeProgram(shader, decoded);
+  Check(decoded.instructions.size() == 6u &&
+            decoded.instructions[1].opcode == Decoder::Opcode::S_ENDPGM &&
+            decoded.instructions.back().opcode == Decoder::Opcode::V_NOP &&
+            decoded.instructions.back().pc == 0x14u,
+        "code span without a terminating s_endpgm failed to decode");
+  Check(!CFG::BuildGraph(decoded).unsupported,
+        "CFG rejected a code span without a terminating s_endpgm");
+}
+
 void TestNewShaderRecompilerVop3LaneReadDestinationEncoding() {
   // Lane-read instructions have scalar results, but their VOP3A destination is
   // encoded in VDST [7:0], not the VOP3B SDST field [14:8].
@@ -6186,10 +6215,29 @@ void TestBoundedMaterialBufferStores(bool scalar_key) {
   auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
   CheckSpirvBinaryValidates(result.spirv);
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  // s_cmp_le_u32 admits wraparound, so the batch induction bound cannot be
+  // proven. The compiler must decline the GPU-selected descriptor instead of
+  // crashing the program or guessing an out-of-bounds table.
   auto unbounded = code;
   unbounded[0x3cu / 4u] = EncodeSopc(0x0bu, 14u, 13u); // s_cmp_le_u32 admits wraparound.
-  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(unbounded, options); },
-              "material selection accepted an inclusive induction bound");
+  auto unproven = ShaderRecompiler::TranslateProgram(unbounded, options);
+  auto unproven_plan = ShaderRecompiler::IR::ExtractResourcePlan(unproven.program);
+  ShaderRecompiler::IR::ResourceSnapshot unproven_snapshot;
+  ShaderRecompiler::IR::ResourceSpecialization unproven_specialization;
+  const ShaderRecompiler::IR::SrtRuntime unproven_runtime{
+      .user_data = user_data, .read_specialization_memory = ReadHostTestMemory};
+  Check(ShaderRecompiler::IR::MaterializeResources(unproven_plan, unproven_runtime,
+                                                   unproven_snapshot,
+                                                   unproven_specialization),
+        "unprovable induction bound failed to fall back to direct descriptors");
+  Check(std::ranges::none_of(unproven_specialization.buffers,
+                             [](const auto &resource) {
+                               return resource.indirect_root !=
+                                      ShaderRecompiler::IR::BufferResource::NoIndirectBuffer;
+                             }),
+        "unprovable induction bound still selected an indirect descriptor");
+  Check(unproven_specialization.buffers.size() == unproven_plan.info.buffers.size(),
+        "unprovable induction bound created an extra descriptor");
 #endif
 }
 
@@ -13824,6 +13872,7 @@ int main() {
   TestDisabledDebugBranches();
   TestOrderedPsDoneEndsProgram();
   TestBranchOverMidShaderEndpgm();
+  TestTrailingPollLoopWithoutEndpgm();
   TestNewShaderRecompilerPixelImageSampleLodSelection();
   TestNewShaderRecompilerBranchConditionForms();
   TestNewShaderRecompilerSetpcBranch();

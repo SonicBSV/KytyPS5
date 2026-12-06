@@ -26,6 +26,7 @@ struct Vop2OpcodeInfo {
 };
 
 constexpr Vop2OpcodeInfo VOP2_OPCODE_LIST[] = {
+    {0x00u, Opcode::V_NOP},
     {0x01u, Opcode::V_CNDMASK_B32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x02u, Opcode::V_DOT2C_F32_F16},
     {0x03u, Opcode::V_ADD_F32, Vop2SdwaProfile::Float32},
@@ -1512,6 +1513,11 @@ void DecodeVop2(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 
 	if (inst.opcode == Opcode::UNSUPPORTED) {
 		SetUnsupported(inst, Family::VOP2, opcode, "VOP2 opcode is not implemented");
+		return;
+	}
+	if (inst.opcode == Opcode::V_NOP) {
+		inst.dst.kind  = OperandKind::Null;
+		inst.src_count = 0;
 		return;
 	}
 	switch (src0) {

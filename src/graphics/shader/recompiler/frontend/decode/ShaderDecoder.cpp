@@ -397,6 +397,7 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 	// fall-through path), so an S_ENDPGM only terminates decode when no seen
 	// branch targets code at or after its end.
 	uint32_t max_branch_target_word = 0;
+	bool     saw_endpgm             = false;
 	for (uint32_t word_index = 0; word_index < code.size();) {
 		program.instructions.emplace_back();
 		DecodeInstruction(code, word_index, program.instructions.back());
@@ -411,12 +412,24 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 				max_branch_target_word = target_index;
 			}
 		}
-		if (inst.opcode == Opcode::S_ENDPGM &&
-		    (word_index >= code.size() || max_branch_target_word < word_index)) {
-			return;
+		if (inst.opcode == Opcode::S_ENDPGM) {
+			saw_endpgm = true;
+			if (word_index >= code.size() || max_branch_target_word < word_index) {
+				return;
+			}
 		}
 	}
 
+	// Running off the end of the code span without a final S_ENDPGM is legal
+	// when one was decoded earlier: compilers may emit an unconditional
+	// poll/wait loop as the trailing block whose paths either loop back into
+	// the function body or branch to the mid-shader S_ENDPGM, so no endpgm
+	// instruction terminates the span. The CFG builder turns a block that runs
+	// off the end of the code span into a Return terminator. If no S_ENDPGM was
+	// decoded anywhere, the span is truncated, which remains an error.
+	if (saw_endpgm) {
+		return;
+	}
 	EXIT("shader decode reached the code boundary before S_ENDPGM");
 }
 
