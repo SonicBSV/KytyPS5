@@ -248,6 +248,7 @@ void Configuration::ApplyOptimizedProfile(const Hardware::HardwareInfo& hardware
 	tessellation_enabled        = cfg.tessellation_enabled;
 	occlusion_queries_enabled   = cfg.occlusion_queries_enabled;
 	native_rt                   = cfg.native_rt;
+	video_out_fhd               = cfg.video_out_fhd_enabled;
 	amd_cpu_enabled             = cfg.amd_cpu_enabled;
 	guest_tsc_enabled           = cfg.guest_tsc_enabled;
 	fullscreen_enabled          = cfg.fullscreen_enabled;

@@ -34,6 +34,7 @@ draw flushes. Sets:
 | Tessellation / occlusion queries / native RT | off | No benefit, wasted GPU work |
 | Intel CPU compatibility patch | on (Intel host) | Guest is Zen 2 |
 | Guest TSC rate | off | enable per game only if timing is wrong |
+| Report FHD to 4K-pinned games | on | Games without the param.json resolution-detection flag (UFC 5) pin a 4K render on any window size; reporting FHD lets them take the lighter path |
 
 ## Required DLSS models
 

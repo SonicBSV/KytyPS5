@@ -334,7 +334,7 @@
             </item>
             <item>
              <widget class="QPushButton" name="button_optimize_pc">
-              <property name="toolTip"><string>Apply the hardware-aware profile for this PC: resolution capped by VRAM (1080p on 8 GB cards such as the RTX 2080 Super), PS5 Pro + DLSS with preset K on Turing/Ampere, relaxed shader float, shader cache, Mailbox present mode, 60 Hz vblank and Intel CPU compatibility on Intel hosts. Folders and profile identity are kept.</string></property>
+              <property name="toolTip"><string>Apply the hardware-aware profile for this PC: resolution capped by VRAM (1080p on 8 GB cards such as the RTX 2080 Super), PS5 Pro + DLSS with preset K on Turing/Ampere, relaxed shader float, shader cache, Mailbox present mode, 60 Hz vblank, Intel CPU compatibility on Intel hosts, and FHD reported to games that pin 4K. Folders and profile identity are kept.</string></property>
               <property name="text"><string>Optimize for this PC</string></property>
              </widget>
             </item>
