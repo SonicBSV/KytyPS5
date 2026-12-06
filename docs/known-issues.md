@@ -6,9 +6,19 @@ build it was seen on — the fix status applies to that build.
 ## UFC 6 (PPSA23566) — deterministic fatal in `ShaderProgram_LightTileMinMaxDepthCS`
 
 - Build: `cf31d88` ("Fork build SonicBSV/KytyPS5 cf31d88"), Linux x86_64.
-- Game: UFC 6 (`PPSA23566`), in/near the lighting path: render pass
-  `Depth_writeHalfResZ_3d`, pipeline
-  `ShaderProgram_LightTileMinMaxDepthCS`, dispatch `30 x 17 x 1`.
+- Game: UFC 6 (`PPSA23566`). Crash page is the fork's GPU-fault dump:
+  "------ GPU Stopped Working Breadcrumb analysis follows ------",
+  "Incomplete breadcrumb found on device 0, processQueue 0, frameIndex
+  106, dataIndex 1, hardware queue Main". Breadcrumbs 000000–000013
+  completed (depthPrePass:Foreground, mainForegroundGBuffer,
+  VelocityVectorFromGeometry/VelocityVectorFromDepth,
+  worldMainGeometryPassDecal); first incomplete at 000014
+  `Depth_writeHalfResZ_3d`, sub-op `EmptyDispatchClear` x4 afterwards.
+  Last begun renderPass `Depth_writeHalfResZ_3d`; last bound pipeline
+  `ShaderProgram_LightTileMinMaxDepthCS`; last opcode `Dispatch`
+  `30 x 17 x 1`. It is unknown yet whether the "GPU stopped" banner is
+  the trigger or the fatal-page teardown dump — ordering in the log
+  decides (see below).
 - Symptom: the emulator prints a crash page with breadcrumbs. The
   stride-1 marker is a GPU-stopped-near `Depth_writeHalfResZ_3d`, then:
 
@@ -32,6 +42,13 @@ build it was seen on — the fix status applies to that build.
 - The IR/RDNA2 dump of this exact shader is expected in the log
   ("ShaderRecompiler compute … native IR before resource tracking:" for
   hash `b3d552591a582993`), provided shader logging is not Silent.
+- Open question to settle first: which fired first — the recompiler
+  `Fail()` ("shader resource tracking: …") or a genuine GPU fault
+  ("GPU Stopped"/`ErrorDeviceLost` lines)? Order:
+  `grep -n -iE 'b3d552591a582993|gpu stopped|device.?lost|errordevicelost' <log>`.
+  Fail-first → recompiler limitation (see investigation path below).
+  GPU-fault-first → same class as the device-lost fixes: the lightning
+  compute path itself faults the GPU.
 - Investigation path: capture that dump from the log, identify the exact
   access pattern (load width / carried descriptor chain), and either
   extend `ResourceTracking`'s indirect/carried descriptor handling to
