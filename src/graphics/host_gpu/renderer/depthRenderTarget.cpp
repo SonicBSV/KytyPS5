@@ -368,15 +368,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		region.srcSubresource = {aspect, range.base_level, range.base_layer,
 		                         range.layer_count};
 		region.dstSubresource = region.srcSubresource;
-		// The cached read/write images can differ in size when the guest resizes depth targets
-		// (dynamic resolution). Copying more than the smaller backing image writes or reads out
-		// of bounds and loses the device, so clamp to both.
-		region.extent = vk::Extent3D {std::min(source.backing.extent.width,
-		                                      destination.backing.extent.width),
-		                              std::min(source.backing.extent.height,
-		                                       destination.backing.extent.height),
-		                              std::min(source.backing.extent.depth,
-		                                       destination.backing.extent.depth)};
+		region.extent = write_desc.info.extent;
 	}
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
 	                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal,
