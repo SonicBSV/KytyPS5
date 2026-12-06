@@ -392,7 +392,11 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 	program.code = code;
 	program.has_swap_pc = false;
 
-	std::vector<bool> branch_targets;
+	// Highest word index any direct branch seen so far jumps to. A direct branch
+	// can jump *over* a mid-shader S_ENDPGM (compilers emit one on the not-taken
+	// fall-through path), so an S_ENDPGM only terminates decode when no seen
+	// branch targets code at or after its end.
+	uint32_t max_branch_target_word = 0;
 	for (uint32_t word_index = 0; word_index < code.size();) {
 		program.instructions.emplace_back();
 		DecodeInstruction(code, word_index, program.instructions.back());
@@ -403,13 +407,12 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 
 		if (IsDirectBranch(inst.opcode)) {
 			const auto target_index = inst.branch_target / sizeof(uint32_t);
-			if (branch_targets.empty()) {
-				branch_targets.resize(code.size());
+			if (target_index < code.size() && target_index > max_branch_target_word) {
+				max_branch_target_word = target_index;
 			}
-			branch_targets[target_index] = true;
 		}
 		if (inst.opcode == Opcode::S_ENDPGM &&
-		    (word_index >= code.size() || branch_targets.empty() || !branch_targets[word_index])) {
+		    (word_index >= code.size() || max_branch_target_word < word_index)) {
 			return;
 		}
 	}

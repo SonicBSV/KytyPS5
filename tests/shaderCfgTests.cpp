@@ -2179,6 +2179,30 @@ void TestOrderedPsDoneEndsProgram() {
         "s_endpgm_ordered_ps_done did not end the program");
 }
 
+void TestBranchOverMidShaderEndpgm() {
+  using namespace ShaderRecompiler;
+  // Captured UFC 6 (trinity/DLSS config) compute shader, hash 0x71576779c438bc01:
+  // a forward conditional branch jumps over a mid-shader s_endpgm (the
+  // not-taken fall-through path). Decode must continue past that s_endpgm,
+  // otherwise the CFG build rejects the branch target past the truncation.
+  const std::array shader = {
+      EncodeSopp(0x05, 4),  // 0x00 s_cbranch_scc1 -> 0x00 + 4 + 4*4 = 0x14
+      EncodeSopp(0x00),     // 0x04 s_nop
+      EncodeSopp(0x01),     // 0x08 s_endpgm (mid-shader, not a branch target)
+      EncodeSopp(0x00),     // 0x0c s_nop
+      EncodeSopp(0x00),     // 0x10 s_nop
+      EncodeSopp(0x00),     // 0x14 s_nop (branch target)
+      EncodeSopp(0x01),     // 0x18 s_endpgm (final)
+  };
+  Decoder::Program decoded;
+  Decoder::DecodeProgram(shader, decoded);
+  Check(decoded.instructions.size() == 7u &&
+            decoded.instructions[2].opcode == Decoder::Opcode::S_ENDPGM &&
+            decoded.instructions.back().opcode == Decoder::Opcode::S_ENDPGM &&
+            decoded.instructions.back().pc == 0x18u,
+        "direct branch over mid-shader s_endpgm truncated decode");
+}
+
 void TestNewShaderRecompilerVop3LaneReadDestinationEncoding() {
   // Lane-read instructions have scalar results, but their VOP3A destination is
   // encoded in VDST [7:0], not the VOP3B SDST field [14:8].
@@ -13799,6 +13823,7 @@ int main() {
   TestCapturedBufferAtomicsX2();
   TestDisabledDebugBranches();
   TestOrderedPsDoneEndsProgram();
+  TestBranchOverMidShaderEndpgm();
   TestNewShaderRecompilerPixelImageSampleLodSelection();
   TestNewShaderRecompilerBranchConditionForms();
   TestNewShaderRecompilerSetpcBranch();
