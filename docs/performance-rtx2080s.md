@@ -70,13 +70,35 @@ You will see exactly one of these:
 - `DLSS: upscaling PSSR with the model in ...` — it works.
 
 The model folder must contain the Linux NGX DLSS model
-`libnvidia-ngx-dlss.so.*` (a version your driver NGX accepts; 621.47 is
-recent, any DLSS 3/4-era build should do). Sources: the NVIDIA DLSS SDK
-for Linux (developer.nvidia.com, free developer account — the SDK archive
-ships both the Windows and Linux binaries), or the DLSS `.so` that some
-native Linux games bundle with their data. Copy it into the folder set in
-**DLSS model folder**; you can keep `nvngx_dlss.dll` there for dual-boot,
-NGX on Linux ignores it.
+`libnvidia-ngx-dlss.so.*`. NVIDIA publishes it officially in its DLSS
+repository on GitHub — no developer account required:
+
+- Repo: https://github.com/NVIDIA/DLSS (releases, e.g. v310.9.16,
+  published 2026-10-16), path `lib/Linux_x86_64/rel/`.
+- Direct file (v310.9.16, 59 MB):
+  `https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16`
+
+Commands for the CachyOS machine (the sandbox used for this repo cannot
+fetch raw.githubusercontent.com, so run these locally):
+
+    cd /mnt/storage/DLSS-Models
+    wget https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16
+    chmod +x libnvidia-ngx-dlss.so.310.9.16
+
+Notes:
+
+- Keep `nvngx_dlss.dll` in the folder if you dual-boot; Linux NGX uses the
+  `.so` only.
+- Super Resolution needs exactly this file — `libnvidia-ngx-dlssd.so.*`
+  (Ray Reconstruction) and `libnvidia-ngx-dlssg.so.*` (Frame Generation)
+  are separate features and are not required for upscaling.
+- Preset K was introduced in DLSS SDK 310.2.0, so any 310.2.0+ model
+  supports it. If the newest model is refused by your driver's NGX, take
+  an older tag from the same repo (e.g. v310.5.3, which NVIDIA's Linux
+  driver guide uses as the example) — same folder layout, just a different
+  URL.
+- Do not commit the model into git; it is a 40-60 MB proprietary binary
+  and belongs in the machine folder.
 
 FSR (the fallback needing no NVIDIA anything) is **not** a two-DLL drop on
 Linux: AMD only ships the FidelityFX SDK prebuilt for Windows (verified:
