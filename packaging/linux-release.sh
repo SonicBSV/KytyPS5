@@ -88,6 +88,25 @@ readelf -d "$STAGE/kyty_launcher" | grep -q 'RPATH.*\$ORIGIN/lib' \
 "$STAGE/kyty_emulator" --help >/dev/null || { echo 'error: kyty_emulator --help failed'; exit 1; }
 ldd "$STAGE/kyty_emulator" >/dev/null || { echo 'error: ldd on kyty_emulator failed'; exit 1; }
 
+# Optional, explicit, and OFF by default: bundle third-party cheat JSONs.
+# Never used in CI or public shares; intended for a personal archive.
+#   KYTY_RELEASE_BUNDLE_PATCHES=/path/to/_Patches packaging/linux-release.sh
+PATCHES_NOTE="none — drop your own under _Patches/ next to kyty_launcher (auto-detected at launch)"
+if [[ -n "${KYTY_RELEASE_BUNDLE_PATCHES:-}" ]]; then
+    if [[ ! -d "$KYTY_RELEASE_BUNDLE_PATCHES" ]]; then
+        echo "error: KYTY_RELEASE_BUNDLE_PATCHES='$KYTY_RELEASE_BUNDLE_PATCHES' is not a directory" >&2
+        exit 1
+    fi
+    n=0
+    mkdir -p "$STAGE/_Patches"
+    while IFS= read -r -d '' f; do
+        cp "$f" "$STAGE/_Patches/"
+        n=$((n + 1))
+    done < <(find "$KYTY_RELEASE_BUNDLE_PATCHES" -maxdepth 1 -type f -name '*.json' -print0)
+    echo ">> Bundled $n cheat JSON(s) from $KYTY_RELEASE_BUNDLE_PATCHES into _Patches/ (third-party content)"
+    PATCHES_NOTE="third-party cheat files bundled under _Patches/ — do NOT redistribute publicly without permission"
+fi
+
 cat > "$STAGE/RELEASE.txt" <<EOF2
 KytyPS5 ${RELEASE_TAG}
 =====================
@@ -118,6 +137,9 @@ Linux notes
  - The measured 1080p60 / RTX 2080S profile ships as
    docs/game-configs/ufc-rtx2080s.json in the source tree; import it via
    Global settings -> Import game configs if it matches your hardware.
+Bundled patches
+---------------
+${PATCHES_NOTE}
 EOF2
 
 echo ">> Pack"
