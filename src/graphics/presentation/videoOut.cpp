@@ -1722,6 +1722,10 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	    ((attribute3 & 4) != 0 || Config::VideoOutFhdEnabled()) && driver.width < 3840 &&
 	    driver.height < 2160;
 	status->resolution = detect_resolution ? 1u : 2u;
+	static std::atomic_bool fhd_logged {false};
+	if (Config::VideoOutFhdEnabled() && !fhd_logged.exchange(true, std::memory_order_relaxed)) {
+		LOGF("\t --video-out-fhd: reporting Full HD output to the game\n");
+	}
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	status->refreshRate =
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
