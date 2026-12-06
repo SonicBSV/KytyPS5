@@ -1272,15 +1272,24 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::
 	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		const auto args   = IndirectBufferArgs(ctx, inst);
 		const auto buffer = PrepareIndirectBuffer(state, args);
-		// Unbound V#s stay inert, mirroring the indirect-load helpers.
+		// Unbound V#s stay inert, mirroring the indirect-load helpers. A misaligned DWORD write
+		// would wrap onto a neighbouring DWORD via the masked base address, so it is dropped too.
 		const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
 		                                 ConstantU32(state, 0));
+		const auto byte_offset = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+		                                 Unary(state, spv::OpUConvert, TypeU32(state), buffer.address),
+		                                 ConstantU32(state, 3u));
+		const auto aligned = Binary(state, spv::OpIEqual, TypeBool(state), byte_offset,
+		                            ConstantU32(state, 0u));
 		const auto base = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 		                         ConstantU64(state, ~uint64_t {3}));
+		// Use the full-DWORD payload containment check so a DWORD write never crosses a record.
 		const auto in_bounds =
 		    AndCondition(state, valid_format,
-		                 IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, sizeof(uint32_t)),
-		                                        false));
+		                 AndCondition(state, aligned,
+		                             IndirectBufferInBounds(state, buffer, 0u,
+		                                                    ConstantU32(state, sizeof(uint32_t)),
+		                                                    true)));
 		EmitIfCondition(state, in_bounds, [&]() { StoreBdaDword(ctx, base, data, mem.coherent); });
 	});
 }

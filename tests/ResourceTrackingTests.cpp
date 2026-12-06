@@ -7691,10 +7691,21 @@ void TestFiniteBufferSelection() {
   ResourceSpecialization specialization;
   Check(MaterializeResources(plan, runtime, snapshot, specialization) && snapshot.buffers.size() == 5u,
         "finite buffer selection lost table roots after DCE or probed outside its domain");
+  // Unprovable EXEC or selector domains become runtime-bounded indirect stores, matching
+  // the load path; the choice is no longer a compile-time error for raw DWORD stores.
   for (const auto variant : {Variant::WiderExec, Variant::Unbounded, Variant::Cycle, Variant::TooMany}) {
     auto invalid = make(variant);
-    CheckFatal([&] { invalid->PlanAndTrack(); }, "not a valid runtime value",
-               "finite buffer selection accepted an unproved EXEC or selector domain");
+    invalid->PlanAndTrack();
+    uint32_t checked = 0;
+    for (auto* block : invalid->program.blocks)
+      for (const auto& inst : *block)
+        if (inst.GetOpcode() == ValueOpcode::StoreBufferU32) {
+          const auto& info = invalid->program.memory_info[inst.Flags<MemoryFlags>().index];
+          Check(info.kind == ResourceKind::IndirectBuffer,
+                "finite buffer selection store was not reclassified for GPU-selected access");
+          ++checked;
+        }
+    Check(checked == 1u, "finite buffer selection test lost its store instruction");
   }
 }
 
@@ -7854,10 +7865,26 @@ void TestPackedScalarBufferSelection() {
   memory.words[17] = 4u << 16u;
   memory.words[19] |= 3u << 28u;
   Check(!materialize(), "indexed DWORD write accepted raw byte bounds");
-  for (auto bad : {0u, 1u, 2u}) {
-    auto invalid = make(bad == 0u ? 28u : 24u, bad == 1u, bad == 2u ? 2u : 0u);
-    CheckFatal([&] { invalid->PlanAndTrack(); }, "not a valid runtime value",
-               "packed selector accepted a cross-byte shift, leafless cycle, or unaligned DWORD offset");
+  // An unaligned immediate DWORD offset keeps the compile-time error path; the raw
+  // unprovable selectors become runtime-bounded indirect stores, matching loads.
+  for (auto bad : {0u, 1u}) {
+    auto invalid = make(bad == 0u ? 28u : 24u, bad == 1u, 0u);
+    invalid->PlanAndTrack();
+    uint32_t checked = 0;
+    for (auto* block : invalid->program.blocks)
+      for (const auto& inst : *block)
+        if (inst.GetOpcode() == ValueOpcode::StoreBufferU32) {
+          const auto& info = invalid->program.memory_info[inst.Flags<MemoryFlags>().index];
+          Check(info.kind == ResourceKind::IndirectBuffer,
+                "packed selector store was not reclassified for GPU-selected access");
+          ++checked;
+        }
+    Check(checked == 1u, "packed selector test lost its store instruction");
+  }
+  {
+    auto unaligned = make(24u, false, 2u);
+    CheckFatal([&] { unaligned->PlanAndTrack(); }, "not a valid runtime value",
+               "packed selector accepted an unaligned DWORD offset");
   }
   auto mixed = make(24u, false, 0u, true);
   mixed->PlanAndTrack();

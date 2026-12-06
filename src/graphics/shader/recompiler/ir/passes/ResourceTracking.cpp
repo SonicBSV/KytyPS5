@@ -4481,7 +4481,8 @@ private:
 			               memory.resource * 4u, handle, source)) {
 				if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
 				                                                       : ResourceKind::Buffer) &&
-				    (memory.SupportsIndirectBufferLoad(op) || memory.SupportsIndirectBufferStore(op))) {
+				    (memory.SupportsIndirectBufferLoad(op) ||
+				     memory.SupportsIndirectBufferStore(op))) {
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 					return;
 				}
