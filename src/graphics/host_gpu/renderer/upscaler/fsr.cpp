@@ -7,6 +7,7 @@
 
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
+#include <string>
 #include <string_view>
 #include <vulkan/vulkan_format_traits.hpp>
 
@@ -144,18 +145,42 @@ void Load() {
 		Warn("no folder is set");
 		return;
 	}
-	g_module =
-	    SDL_LoadObject(Common::PathToString(folder / "amd_fidelityfx_loader_vk.dll").c_str());
-	if (g_module == nullptr) {
-		Warn(fmt::format("{} has no amd_fidelityfx_loader_vk.dll for this system",
-		                 Common::PathToString(folder)));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// AMD ships the FFX loader prebuilt for Windows only.
+	static constexpr std::string_view kLoaderNames[] = {"amd_fidelityfx_loader_vk.dll"};
+#else
+	// No prebuilt Linux loader exists; a from-source FFX SDK build installs
+	// libamd_fidelityfx_loader_vk.so. The .dll name stays as a fallback (SDL's
+	// dlopen accepts any ELF regardless of the extension).
+	static constexpr std::string_view kLoaderNames[] = {"libamd_fidelityfx_loader_vk.so",
+	                                                    "amd_fidelityfx_loader_vk.dll"};
+#endif
+	std::string        tried;
+	SDL_SharedObject*  module = nullptr;
+	for (const std::string_view name: kLoaderNames) {
+		if (!tried.empty()) {
+			tried += ", ";
+		}
+		tried += std::string(name);
+		module = SDL_LoadObject(Common::PathToString(folder / std::string(name)).c_str());
+		if (module != nullptr) {
+			break;
+		}
+	}
+	if (module == nullptr) {
+		Warn(fmt::format("{} has no usable FFX loader for this system (tried {})",
+		                 Common::PathToString(folder), tried));
 		return;
 	}
+	g_module = module;
 	if (!Bind(g_api.create, "ffxCreateContext") || !Bind(g_api.destroy, "ffxDestroyContext") ||
 	    !Bind(g_api.query, "ffxQuery") || !Bind(g_api.dispatch, "ffxDispatch")) {
 		Warn("the FidelityFX loader lacks an entry point");
 		Shutdown();
+		return;
 	}
+	Log::WriteToConsoleAndLog(fmt::format("FSR: loaded the FFX loader from {}\n",
+	                                      Common::PathToString(folder)));
 }
 
 void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_proc_addr) {
@@ -180,7 +205,7 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
 		Shutdown();
 		return;
 	}
-	Log::WriteToConsoleAndLog(fmt::format("FSR: upscaling PSSR with FSR {} from the DLLs in {}\n",
+	Log::WriteToConsoleAndLog(fmt::format("FSR: upscaling PSSR with FSR {} from the libraries in {}\n",
 	                                      version, Common::PathToString(Config::GetFsrFolder())));
 }
 

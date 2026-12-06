@@ -52,29 +52,46 @@ cleanly and the game falls back to linear upscaling.
 ## Making DLSS actually work on this machine (Linux)
 
 The 2080S game config already sets Pro + DLSS + preset K. On Linux, Kyty
-loads the driver's `libnvidia-ngx.so.1` and then asks NGX for the
-folder's models. If any step fails it silently falls back to plain linear
-upscaling. Diagnose instead of guessing — run once and send these lines:
+loads the driver's `libnvidia-ngx.so.1` and then hands NGX the model
+folder; NGX then dlopens the *Linux* model by itself. A **Windows**
+`nvngx_dlss.dll` in that folder is useless on Linux — it is a PE binary
+and neither NGX nor SDL/dlopen can load it. Diagnose instead of guessing
+— run once and check:
 
-    grep -iE 'dlss|ngx' <full log>
+    grep -iE 'dlss|ngx|fsr' <full log>
 
 You will see exactly one of these:
 
 - `DLSS: NVSDK_NGX_VULKAN_GetCapabilityParameters failed` — NGX core is
   present but refused capabilities (driver/NGX mismatch).
 - `DLSS: SuperSampling.Available query ..., value 0, FeatureInitResult 0x...`
-  — NGX works but the **model folder** is wrong for this driver/NGX. The
-  `FeatureInitResult` hex tells why (model not found / engine mismatch /
-  driver too old). Point **DLSS model folder** at a folder with the
-  *Linux* DLSS model matching your driver's NGX (not a Windows
-  `nvngx_dlss.dll`), or leave the folder empty (disables DLSS cleanly).
+  — NGX works but no usable Linux model was found. The `FeatureInitResult`
+  hex tells why (model not found / engine mismatch / driver too old).
 - `DLSS: upscaling PSSR with the model in ...` — it works.
 
-FSR is the fallback that needs no NVIDIA anything: point **FSR model
-folder** at a folder containing AMD's FidelityFX SDK Vulkan binaries
-`amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll`
-(download the FidelityFX SDK; drop the two DLLs in a folder). Any GPU runs
-it, including this Turing card. XeSS is not supported by this build.
+The model folder must contain the Linux NGX DLSS model
+`libnvidia-ngx-dlss.so.*` (a version your driver NGX accepts; 621.47 is
+recent, any DLSS 3/4-era build should do). Sources: the NVIDIA DLSS SDK
+for Linux (developer.nvidia.com, free developer account — the SDK archive
+ships both the Windows and Linux binaries), or the DLSS `.so` that some
+native Linux games bundle with their data. Copy it into the folder set in
+**DLSS model folder**; you can keep `nvngx_dlss.dll` there for dual-boot,
+NGX on Linux ignores it.
+
+FSR (the fallback needing no NVIDIA anything) is **not** a two-DLL drop on
+Linux: AMD only ships the FidelityFX SDK prebuilt for Windows (verified:
+`Kits/FidelityFX/signedbin` in the SDK tree contains `.dll`/`.lib` only —
+no Linux `.so`). To use it on Linux you must build the FFX SDK from
+source (MIT, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) —
+the ffx-api loader plus the FSR3 Vulkan provider — and install the
+resulting Linux libraries. Kyty then loads them: it tries
+`libamd_fidelityfx_loader_vk.so` in the folder first, then falls back to
+the Windows name `amd_fidelityfx_loader_vk.dll` (dlopen does not care
+about the extension, only about ELF vs PE). Note the loader internally
+loads the upscaler provider — check its own build/runtime logs if the
+upscaler itself is not found. If any of this fails, the game still runs —
+just with the default linear upscaler. XeSS is not supported by this
+build.
 
 With DLSS or FSR on the Pro path, UFC 5/6 render their Pro-tier internal
 resolution (well above 720p) and the upscaler reconstructs 1920x1080 —
