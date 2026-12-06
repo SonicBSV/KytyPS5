@@ -34,6 +34,11 @@ void ApplyOptimizedProfile(Config::ConfigOptions& cfg, const HardwareInfo& hardw
 	cfg.present_mode     = Config::PresentMode::Mailbox;
 	cfg.vblank_frequency = 60;
 
+	// Games whose param.json does not set ATTRIBUTE3 bit 2 (UFC 5 is one) pin a
+	// 4K render even on FHD windows. Reporting an FHD output lets them take the
+	// lighter path; the window size itself stays as configured above.
+	cfg.video_out_fhd_enabled = true;
+
 	// PS5 Pro mode unlocks the PSSR path in Pro-enhanced games (UFC 5/6).
 	// It is a no-op for games without Trinity support in param.json.
 	cfg.pro_enabled = true;

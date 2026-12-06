@@ -78,6 +78,7 @@ TEST(HardwareProfile, OptimizedProfileKeepsUserDataAndAppliesTargetDefaults) {
 	EXPECT_EQ(cfg.fsr_folder, std::filesystem::path("fsr"));
 	EXPECT_EQ(cfg.flush_draws, 123);
 	EXPECT_EQ(cfg.screen_width, 1920u);
+	EXPECT_EQ(cfg.video_out_fhd_enabled, true);
 	EXPECT_EQ(cfg.screen_height, 1080u);
 	EXPECT_EQ(cfg.present_mode, Config::PresentMode::Mailbox);
 	EXPECT_EQ(cfg.vblank_frequency, 60u);
