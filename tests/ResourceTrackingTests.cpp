@@ -7749,8 +7749,16 @@ void TestGuardedCarriedBufferKey() {
     f.PlanAndTrack();
     return ExtractResourcePlan(f.program);
   };
-  CheckFatal([&] { make(Key::Bypass); }, "not a valid runtime value",
-             "unchecked incoming lane borrowed the bound of another Phi arm");
+  {
+    // An unchecked incoming Phi lane can no longer borrow the bound of another arm; the raw
+    // DWORD x2 store reclassifies to the GPU-selected indirect path instead of failing.
+    auto bypass = make(Key::Bypass);
+    uint32_t indirect = 0;
+    for (const auto& info : bypass.memory_info)
+      indirect += info.kind == ResourceKind::IndirectBuffer ? 1u : 0u;
+    Check(indirect == 1u,
+          "unchecked incoming lane was not reclassified for GPU-selected access");
+  }
   TestMemory memory;
   std::array<uint32_t, 3> data{uint32_t(memory.base), 0u, 0u};
   SrtRuntime runtime{.user_data = data, .userdata = &memory, .read_specialization_memory = ReadTestMemory};

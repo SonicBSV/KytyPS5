@@ -3066,7 +3066,8 @@ private:
 		if (opcode == ValueOpcode::StoreBufferU8)
 			return !memory.formatted && memory.data_bits == 8u;
 		const auto components = BufferComponentCount(opcode);
-		if (opcode == ValueOpcode::StoreBufferU32x2 || opcode == ValueOpcode::StoreBufferU32x4)
+		if (opcode == ValueOpcode::StoreBufferU32x2 || opcode == ValueOpcode::StoreBufferU32x3 ||
+		    opcode == ValueOpcode::StoreBufferU32x4)
 			return memory.data_bits == 32u && memory.data_dwords == components &&
 			       (!memory.formatted || (components == 4u && memory.component_count == 4u));
 		return memory.formatted && memory.data_dwords == components &&
@@ -4491,7 +4492,7 @@ private:
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
 					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted DWORD "
-					     "load, or a raw DWORD store");
+					     "load, or a raw DWORD x1/x2/x3/x4 store");
 				}
 			}
 			resource = AddBuffer(source, memory, op, flags.pc);

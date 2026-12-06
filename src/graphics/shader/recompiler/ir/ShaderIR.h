@@ -95,12 +95,19 @@ struct MemoryInfo {
 	// A raw 32-bit DWORD store can take the GPU-selected indirect path:
 	// the emitter bounds the record index and byte offset against NUM_RECORDS at run time,
 	// suppresses misaligned dword writes, and stays inert for an unbound (null-format) V#.
-	// Subword, multi-dword, formatted and typed stores keep the compile-time error path.
+	// Raw unformatted DWORD x1/x2/x3/x4 stores are supported; the whole payload is covered
+	// by one runtime containment check and is dropped in full if it does not fit the record,
+	// so a vector store never writes partially. Subword, formatted and typed stores keep
+	// the compile-time error path.
 	// The statically-known VADDR immediate must stay DWORD aligned; a dynamic offset that
 	// is not aligned at run time is dropped by the emitted shader instead of wrapping.
 	[[nodiscard]] bool SupportsIndirectBufferStore(ValueOpcode opcode) const {
-		if (opcode != ValueOpcode::StoreBufferU32 || data_bits != 32u || data_dwords != 1u ||
-		    formatted || typed) return false;
+		const uint32_t components = opcode == ValueOpcode::StoreBufferU32    ? 1u
+		                         : opcode == ValueOpcode::StoreBufferU32x2  ? 2u
+		                         : opcode == ValueOpcode::StoreBufferU32x3  ? 3u
+		                         : opcode == ValueOpcode::StoreBufferU32x4  ? 4u : 0u;
+		if (components == 0u || data_bits != 32u || data_dwords != components || formatted || typed)
+			return false;
 		return (offset & 3u) == 0u;
 	}
 

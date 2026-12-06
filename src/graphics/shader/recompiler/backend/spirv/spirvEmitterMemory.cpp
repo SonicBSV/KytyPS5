@@ -1269,6 +1269,9 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                          uint32_t data) {
 	auto& state = ctx.state;
+	// Raw unformatted DWORD x1/x2/x3/x4 stores. The whole payload is covered by one runtime
+	// containment check; a vector store never writes partially into a record.
+	const uint32_t components = IR::BufferComponentCount(inst.GetOpcode());
 	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
 		const auto args   = IndirectBufferArgs(ctx, inst);
 		const auto buffer = PrepareIndirectBuffer(state, args);
@@ -1283,14 +1286,28 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::
 		                            ConstantU32(state, 0u));
 		const auto base = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 		                         ConstantU64(state, ~uint64_t {3}));
-		// Use the full-DWORD payload containment check so a DWORD write never crosses a record.
+		// Use the full payload containment check so a DWORD write never crosses a record.
 		const auto in_bounds =
 		    AndCondition(state, valid_format,
 		                 AndCondition(state, aligned,
 		                             IndirectBufferInBounds(state, buffer, 0u,
-		                                                    ConstantU32(state, sizeof(uint32_t)),
+		                                                    ConstantU32(state, components * 4u),
 		                                                    true)));
-		EmitIfCondition(state, in_bounds, [&]() { StoreBdaDword(ctx, base, data, mem.coherent); });
+		EmitIfCondition(state, in_bounds, [&]() {
+			for (uint32_t component = 0; component < components; component++) {
+				auto word = data;
+				if (components != 1u) {
+					word = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, data,
+					                          component);
+				}
+				const auto address = component == 0u
+				                         ? base
+				                         : Binary(state, spv::OpIAdd, TypeU64(state), base,
+				                                  ConstantU64(state, component * 4u));
+				StoreBdaDword(ctx, address, word, mem.coherent);
+			}
+		});
 	});
 }
 
