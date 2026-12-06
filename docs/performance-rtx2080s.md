@@ -77,3 +77,101 @@ Import accepts only PPSA IDs and only canonical values.
 
 Note: `D:\Games\Emu\PS5\KytyPS5` is your Windows checkout. This clone gets
 the same changes when you pull/merge this branch.
+
+### DLSS on the RTX 2080 Super (verified, driver 621.x)
+
+On the target machine Kyty always falls back to linear PSSR, and it is not
+the model folder's fault. `vkCreateDevice` refuses `VK_NVX_binary_import`
+when a large guest address-space reservation already exists (NVIDIA forum
+repro on Turing/2080 Ti, March 2025:
+<https://forums.developer.nvidia.com/t/minimal-repro-attached-vkcreatedevice-fails-if-vk-nvx-binary-import-is-specified-and-a-large-windows-memory-reservation-has-previously-been-made/327221>).
+The driver reports the extension, then fails device creation for it; Kyty
+probes optional extensions one at a time, keeps the rest, and NGX then
+reports `SuperSampling.Available=0` with `FeatureInitResult=0xbad00002`
+(`NVSDK_NGX_Result_FAIL_PlatformError`) — long before any model DLL is
+loaded. Driver updates do not help: 621.47 (R620, Dec 2026) lists no fix;
+the forum thread has no NVIDIA response. On Turing, DLSS Frame Generation
+is unavailable (needs Ada+), and DLSS 4.5 transformer presets L/M are slow
+without FP8 — preset K is used automatically.
+
+The working alternative for temporal AI upscaling here is XeSS (not
+integrated yet) or plain linear PSSR. Fixing DLSS for real means reserving
+the guest address space so the driver can accept `VK_NVX_binary_import`
+(RyGT-style interop window) — a kernel rework, not a settings change.
+
+## Precompiling shaders (the shader cache)
+
+The emulated guest compiles pipelines lazily on first draw, which shows up
+as multi-second hitches in game (`Pipeline compiles` in the F2 overlay).
+Kyty can instead rebuild every pipeline the guest has already used, in
+parallel, at startup. Requirements and behaviour:
+
+- **`--shader-cache` must be passed** (the launcher's optimized profile and
+  the JSON game configs set it; raw CLI runs should too). Without the flag
+  the store is never opened, let alone reused.
+- Store: `_PipelineCache\<TITLEID>.shaders` (SPIR-V + pipeline keys). The
+  **driver** cache `_PipelineCache\<TITLEID>.bin` works independently.
+- The store header hashes the executable's last-write time, the SPIR-V
+  profile (relaxed float, robustness, ray query, …) and compute limits.
+  **Every rebuild of the emulator invalidates the store** — re-warm after
+  each rebuild. Keep flags that affect SPIR-V identical between runs
+  (e.g. `--relaxed-shader-float`) or the store is rebuilt from scratch.
+- Warm-up runs: launch with `--shader-cache`, play menu → fight → replay
+  and quit **normally** so the store flushes. Two or three warm runs cover
+  most scenes. The first warm run is slow by design; later runs log
+  `Shader cache: loaded X programs, Y modules, Z pipelines in T ms`
+  (this machine: ~700 ms, 3686 programs / 3741 pipelines after warm-up).
+- Anything the guest has never requested still compiles lazily at first
+  use — a warm cache removes repeat hitches, it cannot predict new scenes.
+
+## The internal 4K (Pro) path
+
+With `--trinity`, UFC 5 takes its PS5 Pro path and renders internally at a
+much higher resolution. Kyty does not downscale guest-chosen internal
+resolution; `--screen-width/height` only sizes the final output. The only
+lever to reduce the internal load is to drop `--trinity` (the game falls
+back to its standard path) — less VRAM pressure (8 GB cards thrash easily),
+fewer shaders, lower quality. A 720p output helps the presentation cost and
+the final upscale only.
+
+## UFC forks (analyzed 2026-12-05) and the depth-copy fixes
+
+Two Windows builds packaged for EA Sports UFC were reviewed against our tree
+(the fork's history is unrelated to the re-imported upstream snapshot, so
+fixes were ported by hand):
+
+- **roshanarunk/KytyPS5-UFC5-builds** — prebuilt-only "tuned for UFC 5" zip
+  (2026-10-18). No public source, no changelog; GPL source on request.
+  Nothing verifiable to port.
+- **fxandrei/KytyPS5-ufc6** — GPL-2.0 fork of the real KytyPS5 history
+  (Oct 31 base) with a `ufc6-perf` branch and releases `ufc6-v20261031(b..d)`,
+  `ufc6-v20261124-preview.1`. The current preview is explicitly "not a stable
+  or 60 FPS release" and still shows native-4K corruption and instability.
+  At 1080p output it reaches clean combat; the config that worked was
+  default BAR allocation + 1080p.
+
+### Ported: CopyImageWithBuffer extent clamp (bbf19c98)
+
+`Image::CopyImageWithBuffer` copied the **source** extent into a possibly
+**smaller** destination for depth/cache images. UFC resizes D32 targets with
+the dynamic resolution (1600x904, 1728x976, 960x544, ...) every few frames; the
+out-of-bounds copy reset the GPU (nvlddmkm event 153) — 4 of 4 fight runs died
+before the menu or at the fight start, all passed after the clamp. **This was
+the suspected root cause of our `MasterSemaphore: vkWaitSemaphores failed ...
+ErrorDeviceLost` fatals (GPU reset mid-run, any driver).**
+
+### Also ported: same class, remaining paths (90cd5afe)
+
+- `DepthStencilCopy` (`depthRenderTarget.cpp`) used `write_desc.info.extent`
+  between the force-dirty depth read/write targets, which can differ in size
+  under dynamic resolution; now clamps to both backing images.
+- `CopyDepthToColor` (`renderDraw.cpp`) used the scissor rect as-is; now
+  clamps to the smaller depth/color backing and skips the copy when empty.
+
+Status: after the clamp, one full session reached combat (~22 FPS) and exited
+normally, but a later run on the same build died at tick 139903 before the
+menu with the same `ErrorDeviceLost`. The crash is intermittent and its root
+cause is still open; see "Driver rollback" in the task notes before touching
+TDR settings. Remaining fork-only changes are UFC 6-specific (elapsed/25 ms
+timing patch, resizable-BAR readbacks — Turing has none, and the ~30 measured
+menu/draw-chain A/B experiments) and were deliberately not ported.
