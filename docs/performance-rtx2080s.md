@@ -36,6 +36,12 @@ draw flushes. Sets:
 | Guest TSC rate | off | enable per game only if timing is wrong |
 | Report FHD to 4K-pinned games | on | Games without the param.json resolution-detection flag (UFC 5) pin a 4K render on any window size; reporting FHD lets them take the lighter path |
 
+## Other profiles
+
+- `docs/performance-rtx4090.md` + `docs/game-configs/ufc-rtx4090.json` —
+  i9-13900K + RTX 4090, 3840x2160 @ 144 Hz, PS5 Pro path with DLSS as the
+  PSSR surrogate (see that guide for what "same as on console" can mean).
+
 ## Required DLSS models
 
 KytyPS5 does not download NVIDIA models. You need a folder with the NGX
