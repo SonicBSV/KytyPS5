@@ -58,6 +58,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
@@ -46324,6 +46325,94 @@ void CheckIndirectBufferStore(VulkanHarness &vulkan) {
   std::printf("[compute] %-32s ok\n", test.name);
 }
 
+void CheckIndirectBufferStoreGpuSelected(VulkanHarness &vulkan) {
+  using namespace ShaderRecompiler::IR;
+  // A raw DWORD store whose descriptor is a per-lane value the compiler cannot prove keeps the
+  // GPU-selected path at run time; lanes bound to an unbound V# stay inert.
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32      RegionB   = 0x100u; // dword offset of region B
+  for (const bool unbound : {false, true}) {
+    TestCase test;
+    test.name = unbound ? "IndirectBufferStoreGpuSelectedUnbound"
+                        : "IndirectBufferStoreGpuSelected";
+    test.initial.assign(512, 0xdeadbeefu);
+    test.bda_mappings = {{GuestBase, 0}};
+    test.has_compute_info = true;
+    test.compute_info.wave_size           = 32;
+    test.compute_info.threads_num[0]      = 32;
+    test.compute_info.threads_num[1]      = test.compute_info.threads_num[2] = 1u;
+    test.compute_info.thread_ids_num      = 1;
+
+    CompiledShader compiled;
+    auto           &program = compiled.program;
+    program.stage                   = ShaderType::Compute;
+    program.wave_size               = 32;
+    program.srt_plan_complete       = true;
+    program.resource_tracking_complete = false;
+    program.shader_info_complete    = false;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto *block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+
+    constexpr u32  word_a[4] = {static_cast<u32>(GuestBase), 0x00040001u, 32u, 0x5204u};
+    const    u32   word_b3   = unbound ? 0x0204u : 0x5204u;
+    constexpr u32  word_b_low = static_cast<u32>(GuestBase + 0x400u);
+
+    auto &lane  = block->AppendNewInst(ValueOpcode::LaneId);
+    auto &cond  = block->AppendNewInst(ValueOpcode::ULessThan32, {Value(&lane), Value(16u)});
+    auto &bad   = block->AppendNewInst(ValueOpcode::IEqual32, {Value(&lane), Value(6u)});
+    auto &index = block->AppendNewInst(ValueOpcode::SelectU32,
+                                       {Value(&bad), Value(0x40000000u), Value(&lane)});
+    auto &data  = block->AppendNewInst(ValueOpcode::IAdd32, {Value(&lane), Value(0x1000u)});
+    auto &exec  = block->AppendNewInst(ValueOpcode::INotEqual32, {Value(&lane), Value(4u)});
+    const auto select = [&](u32 a, u32 b) {
+      return Value(&block->AppendNewInst(ValueOpcode::SelectU32, {Value(&cond), Value(a), Value(b)}));
+    };
+    auto &handle = block->AppendNewInst(
+        ValueOpcode::GetBufferResource,
+        {select(word_a[0], word_b_low), select(word_a[1], word_a[1]), select(word_a[2], word_a[2]),
+         select(word_a[3], word_b3)});
+    handle.SetFlags<uint32_t>(0u);
+    block->AppendNewInst(ValueOpcode::StoreBufferU32,
+                         {Value(&handle), Value(&index), Value(0u), Value(0u),
+                          Value(&data), Value(&exec)});
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .idxen = true});
+
+    ShaderComputeInputInfo compute;
+    compute.wave_size           = 32;
+    compute.host_subgroup_size  = vulkan.SubgroupSize();
+    compute.threads_num[0]      = 32;
+    compute.threads_num[1]      = compute.threads_num[2] = 1;
+    compute.thread_ids_num      = 1;
+    TrackResources(program, {}, {}, {.compute = &compute});
+    Require(test.name, "reclassified",
+            program.memory_info[0].kind == ResourceKind::IndirectBuffer,
+            "unprovable GPU-selected store was not reclassified for GPU-selected access");
+    program.shader_info_complete = false;
+    CollectShaderInfo(program, {.compute = &compute});
+    PushData::Window push_data;
+    compiled.spirv              =
+        ShaderRecompiler::Spirv::EmitProgram(program, {.compute = &compute}, push_data);
+    test.required_spirv         = {"OpConvertUToPtr", "PhysicalStorageBuffer"};
+    ValidateSpirv(test.name, compiled.spirv);
+    CheckSpirvEmission(test, compiled.spirv);
+
+    test.expected = test.initial;
+    for (u32 l = 0; l < 32u; ++l) {
+      if (l == 4u || l == 6u) continue;
+      if (l < 16u) test.expected[l] = 0x1000u + l;
+      else if (!unbound) test.expected[RegionB + l] = 0x1000u + l;
+    }
+    auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
+    vulkan.Dispatch(test, compiled, buffer);
+    const auto actual = vulkan.ReadBuffer(test.name, buffer, test.expected.size());
+    vulkan.DestroyBuffer(&buffer);
+    CompareWords(test, "lane-selected store, EXEC mask, bounds and unbound V#", test.expected,
+                 actual);
+  }
+  std::printf("[compute] %-32s ok\n", "IndirectBufferStoreGpuSelected");
+}
+
 void CheckFiniteFirstLaneImageChoice(VulkanHarness &vulkan) {
   using O = ShaderOpcode;
   constexpr u32 table = 512u, stride = 440u, poison = 0xdeadbeefu;
@@ -58940,6 +59029,7 @@ int main(int argc, char **argv) {
     for (u32 groups : {1u, 2u}) RunCase(&vulkan, BufferStoreWorkgroupDescriptors(groups));
     CheckFiniteBufferSelection(vulkan);
     CheckIndirectBufferStore(vulkan);
+    CheckIndirectBufferStoreGpuSelected(vulkan);
     CheckBoundedRecordBufferAccess(vulkan);
     CheckGpuSelectedRecordBufferAccess(vulkan);
     CheckGuardedWaterfallBufferRecords(vulkan);
@@ -59818,6 +59908,7 @@ int main(int argc, char **argv) {
   CheckSigned16ImageStore(vulkan);
   CheckBoundedFormattedBufferCopy(vulkan);
   CheckIndirectBufferStore(vulkan);
+  CheckIndirectBufferStoreGpuSelected(vulkan);
   CheckBoundedRecordBufferAccess(vulkan);
   CheckGpuSelectedRecordBufferAccess(vulkan);
   CheckGuardedWaterfallBufferRecords(vulkan);

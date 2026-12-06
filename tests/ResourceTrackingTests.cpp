@@ -6350,12 +6350,15 @@ void TestWritableDescriptorPhi() {
                {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
                fixture.AddMemory(memory, 20), merge);
 
-  CheckFatal([&] { fixture.PlanAndTrack(); }, "not a valid runtime value",
-             "control-dependent writable descriptor phi was accepted");
-  Check(!fixture.program.resource_tracking_complete &&
+  // Raw DWORD stores can take the GPU-selected path, exactly like loads: an unprovable
+  // descriptor is not a compile-time error as long as the store bounds-checks at runtime.
+  fixture.PlanAndTrack();
+  Check(fixture.program.resource_tracking_complete &&
             fixture.program.info.buffers.empty() &&
-            fixture.program.descriptor_sources.empty(),
-        "control-dependent writable descriptor phi was not rejected transactionally");
+            fixture.program.descriptor_sources.empty() &&
+            fixture.program.memory_info.size() == 1u &&
+            fixture.program.memory_info[0].kind == ResourceKind::IndirectBuffer,
+        "control-dependent writable descriptor phi was not reclassified for GPU-selected access");
 }
 
 void TestBoundedFormattedBufferStore() {
@@ -8832,8 +8835,19 @@ void TestBoundedRelativeRegisterWrites() {
         {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
         fixture.AddMemory(memory, 0x3e8), exit);
     if (variant != Variant::Bounded) {
-      CheckFatal([&] { fixture.PlanAndTrack(); }, "not a valid runtime value",
-                 "relative register proof discarded a possible loop clobber");
+      // Unprovable clobbered writes take the GPU-selected path with runtime bounds checks
+      // instead of a compile-time error, matching GPU-selected loads.
+      fixture.PlanAndTrack();
+      uint32_t checked = 0;
+      for (auto* block : fixture.program.blocks)
+        for (const auto& inst : *block)
+          if (inst.GetOpcode() == ValueOpcode::StoreBufferU32) {
+            const auto& info = fixture.program.memory_info[inst.Flags<MemoryFlags>().index];
+            Check(info.kind == ResourceKind::IndirectBuffer,
+                  "relative register clobber store was not reclassified for GPU-selected access");
+            ++checked;
+          }
+      Check(checked == 1u, "relative register test lost its store instruction");
       continue;
     }
     fixture.PlanAndTrack();

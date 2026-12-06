@@ -4481,7 +4481,7 @@ private:
 			               memory.resource * 4u, handle, source)) {
 				if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
 				                                                       : ResourceKind::Buffer) &&
-				    memory.SupportsIndirectBufferLoad(op)) {
+				    (memory.SupportsIndirectBufferLoad(op) || memory.SupportsIndirectBufferStore(op))) {
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 					return;
 				}
@@ -4489,7 +4489,8 @@ private:
 				if (source == UINT32_MAX) {
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
-					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted DWORD load");
+					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted DWORD "
+					     "load, or a raw DWORD store");
 				}
 			}
 			resource = AddBuffer(source, memory, op, flags.pc);

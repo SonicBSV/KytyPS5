@@ -92,6 +92,13 @@ struct MemoryInfo {
 		       opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4);
 	}
 
+	// Only raw 32-bit DWORD stores are indirect-buffer capable; subword and formatted
+	// stores stay rejected because the indirect path cannot merge them safely.
+	[[nodiscard]] bool SupportsIndirectBufferStore(ValueOpcode opcode) const {
+		return data_bits == 32u && data_dwords == 1u && !formatted && !typed &&
+		       opcode == ValueOpcode::StoreBufferU32;
+	}
+
 	bool operator==(const MemoryInfo& other) const = default;
 };
 
