@@ -1715,9 +1715,17 @@ KYTY_SYSV_ABI int VideoOutGetOutputStatus(int handle, VideoOutOutputStatus* stat
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE", &attribute);
 	Loader::SystemContentParamSfoGetInt("ATTRIBUTE3", &attribute3);
 	ctx->mutex.Lock();
-	// Primary output reports 4K unless param.json Video-out Info enables resolution detection.
-	status->resolution =
-	    ((attribute3 & 4) != 0 && driver.width < 3840 && driver.height < 2160 ? 1u : 2u);
+	// A sub-4K attached display is not a 4K TV; without param.json resolution detection the game
+	// would otherwise be told it is on a 4K set and pin to a 4K render forever.
+	// --video-out-fhd opts into reporting FHD in that case.
+	const bool detect_resolution =
+	    ((attribute3 & 4) != 0 || Config::VideoOutFhdEnabled()) && driver.width < 3840 &&
+	    driver.height < 2160;
+	status->resolution = detect_resolution ? 1u : 2u;
+	static std::atomic_bool fhd_logged {false};
+	if (Config::VideoOutFhdEnabled() && !fhd_logged.exchange(true, std::memory_order_relaxed)) {
+		LOGF("\t --video-out-fhd: reporting Full HD output to the game\n");
+	}
 	status->dynamicRange = (attribute & 0x20000000) != 0 && driver.IsHdrSupported() ? 2u : 1u;
 	status->refreshRate =
 	    (ctx->output_mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ || Config::GetVblankFrequency() >= 119
