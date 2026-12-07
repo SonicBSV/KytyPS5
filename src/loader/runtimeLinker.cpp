@@ -1249,11 +1249,33 @@ void RuntimeLinker::UnloadProgram(Program* program) {
 	DeleteProgram(program);
 }
 
+namespace {
+
+// Runs on the fault-trace reporter thread, never in the access-violation handler.
+void DescribeGuestCodeAddress(uint64_t rip, char* out, size_t cap) noexcept {
+	if (out == nullptr || cap == 0) {
+		return;
+	}
+	out[0] = '\0';
+	auto* program =
+	    Common::Singleton<RuntimeLinker>::Instance()->FindProgramByAddr(rip);
+	if (program == nullptr) {
+		return;
+	}
+	const auto name = Common::FilenameWithoutDirectory(
+	    Common::PathToGenericString(program->file_name));
+	std::snprintf(out, cap, "%s+0x%" PRIx64, name.c_str(), rip - program->base_vaddr);
+}
+
+} // namespace
+
 RuntimeLinker::RuntimeLinker(): m_symbols(std::make_unique<SymbolDatabase>()) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	Common::DebugCounters::SetGuestCodeDescriber(&DescribeGuestCodeAddress);
 }
 
 RuntimeLinker::~RuntimeLinker() {
+	Common::DebugCounters::SetGuestCodeDescriber(nullptr);
 	Clear();
 }
 

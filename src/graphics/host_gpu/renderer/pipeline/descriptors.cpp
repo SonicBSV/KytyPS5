@@ -123,10 +123,16 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
-	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
-	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id,
-	    {'S', resource.written ? shader_hash : 0});
+	std::pair<Buffer*, uint64_t> obtained {};
+	{
+		Common::DebugCounters::ScopedFaultTimer obtain_timer(
+		    Common::DebugCounters::FaultCounter::RebindObtainNs);
+		obtained = context.GetBufferCache().ObtainBuffer(
+		    address, size, resource.written,
+		    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id,
+		    {'S', resource.written ? shader_hash : 0});
+	}
+	auto [buffer, offset] = obtained;
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -136,6 +142,10 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	buffer_offset = static_cast<uint32_t>(adjustment);
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
 	if (resource.written) {
+		Common::DebugCounters::AddFault(
+		    Common::DebugCounters::FaultCounter::RebindTexInvCalls);
+		Common::DebugCounters::ScopedFaultTimer tex_timer(
+		    Common::DebugCounters::FaultCounter::RebindTexInvNs);
 		context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
 	}
 	return result;
@@ -842,6 +852,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data[layout.MemorySizeDword() + index] =
 		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
 	}
+	Common::DebugCounters::ScopedFaultTimer upload_timer(
+	    Common::DebugCounters::FaultCounter::RebindUploadNs);
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::FlattenedSrt)] != 0) {
 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
 	}

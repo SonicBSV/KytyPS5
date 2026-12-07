@@ -130,6 +130,14 @@ enum class FaultCounter {
 	StreamPolls,
 	StreamWaits,
 	StreamWaitNs,
+	RebindObtainNs,
+	RebindTexInvNs,
+	RebindTexInvCalls,
+	RebindUploadNs,
+	SemaSpinHits,
+	SemaSpinMisses,
+	SemaSpinBudgetSumNs,
+	SemaSpinHitNs,
 	Count
 };
 
@@ -207,7 +215,26 @@ inline std::atomic<uint32_t>          g_srt_samples {0};
 inline std::atomic<uint32_t>          g_dispatch_samples {0};
 inline std::atomic<uint32_t>          g_fault_samples {0};
 inline std::array<FaultSampleSlot, 8> g_fault_read_slots {};
+using GuestCodeDescriber = void (*)(uint64_t rip, char* out, size_t cap) noexcept;
+inline std::atomic<GuestCodeDescriber> g_guest_code_describer {nullptr};
 } // namespace Detail
+
+inline void SetGuestCodeDescriber(Detail::GuestCodeDescriber describer) noexcept {
+	Detail::g_guest_code_describer.store(describer, std::memory_order_release);
+}
+
+inline bool DescribeGuestCode(uint64_t rip, char* out, size_t cap) noexcept {
+	if (out == nullptr || cap == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	const auto describer = Detail::g_guest_code_describer.load(std::memory_order_acquire);
+	if (describer == nullptr) {
+		return false;
+	}
+	describer(rip, out, cap);
+	return out[0] != '\0';
+}
 
 
 [[nodiscard]] inline bool FaultTraceEnabled() noexcept {

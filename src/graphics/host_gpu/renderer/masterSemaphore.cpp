@@ -53,6 +53,44 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		return;
 	}
 
+	// Refresh() only reads the counter and takes no locks. A short adaptive spin catches slices
+	// that complete just after Submit() without paying a blocking semaphore wake-up; genuinely
+	// long GPU waits collapse the budget toward zero (with a rare re-arming probe).
+	if (const uint32_t spin_ns = SpinBudgetForCall(m_spin); spin_ns != 0) {
+		using Common::DebugCounters::FaultCounter;
+		const bool trace    = Common::DebugCounters::FaultTraceEnabled();
+		const auto begin    = std::chrono::steady_clock::now();
+		const auto deadline = begin + std::chrono::nanoseconds(spin_ns);
+		bool       hit      = false;
+		for (;;) {
+			Refresh();
+			if (IsFree(tick)) {
+				hit = true;
+				break;
+			}
+			if (std::chrono::steady_clock::now() >= deadline) {
+				break;
+			}
+			SpinCpuRelax();
+		}
+		RecordSpinOutcome(m_spin, spin_ns, hit);
+		if (trace) {
+			Common::DebugCounters::AddFault(hit ? FaultCounter::SemaSpinHits
+			                                    : FaultCounter::SemaSpinMisses);
+			Common::DebugCounters::AddFault(FaultCounter::SemaSpinBudgetSumNs, spin_ns);
+			if (hit) {
+				const auto elapsed = static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(
+				        std::chrono::steady_clock::now() - begin)
+				        .count());
+				Common::DebugCounters::AddFault(FaultCounter::SemaSpinHitNs, elapsed);
+			}
+		}
+		if (hit) {
+			return;
+		}
+	}
+
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;
 	wait_info.pSemaphores    = &m_semaphore;

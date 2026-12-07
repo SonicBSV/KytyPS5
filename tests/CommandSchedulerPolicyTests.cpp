@@ -1,9 +1,111 @@
+#include "graphics/host_gpu/renderer/spinWaitPolicy.h"
 #include "graphics/host_gpu/renderer/submitPolicy.h"
 
 #include <cstdio>
 
 using Libs::Graphics::CanSkipEmptyFlush;
 using Libs::Graphics::EmptyFlushState;
+using Libs::Graphics::kSpinInitialNs;
+using Libs::Graphics::kSpinMaxNs;
+using Libs::Graphics::kSpinProbeEvery;
+using Libs::Graphics::kSpinProbeNs;
+using Libs::Graphics::RecordSpinOutcome;
+using Libs::Graphics::SpinBudgetForCall;
+using Libs::Graphics::SpinWaitState;
+
+static bool CheckSpinPolicy(unsigned& tested) {
+  SpinWaitState growing {};
+  if (SpinBudgetForCall(growing) != kSpinInitialNs || kSpinInitialNs == 0 ||
+      kSpinInitialNs > kSpinMaxNs) {
+    std::fprintf(stderr, "spin: bad initial budget\n");
+    return false;
+  }
+  for (unsigned i = 0; i < 64u; ++i) {
+    const auto budget = SpinBudgetForCall(growing);
+    RecordSpinOutcome(growing, budget, true);
+    if (SpinBudgetForCall(growing) > kSpinMaxNs) {
+      std::fprintf(stderr, "spin: budget exceeded cap\n");
+      return false;
+    }
+    ++tested;
+  }
+  if (SpinBudgetForCall(growing) != kSpinMaxNs) {
+    std::fprintf(stderr, "spin: hits did not saturate at cap\n");
+    return false;
+  }
+  ++tested;
+
+  // Consecutive misses halve the budget down to zero, then only 1 in kSpinProbeEvery calls
+  // pays a small probe; a probe hit immediately re-arms useful spinning.
+  SpinWaitState shrinking {};
+  unsigned collapse_steps = 0;
+  while (shrinking.budget_ns != 0 && collapse_steps < 32u) {
+    const auto budget = SpinBudgetForCall(shrinking);
+    RecordSpinOutcome(shrinking, budget, false);
+    if (shrinking.budget_ns >= budget) {
+      std::fprintf(stderr, "spin: miss did not shrink %u -> %u\n", budget,
+                   shrinking.budget_ns);
+      return false;
+    }
+    ++collapse_steps;
+    ++tested;
+  }
+  if (shrinking.budget_ns != 0) {
+    std::fprintf(stderr, "spin: misses did not collapse in 32 steps\n");
+    return false;
+  }
+  ++tested;
+  const auto aligned_probe_counter =
+      (kSpinProbeEvery - shrinking.probe_counter % kSpinProbeEvery) % kSpinProbeEvery;
+  for (unsigned i = 0; i < aligned_probe_counter; ++i) {
+    RecordSpinOutcome(shrinking, SpinBudgetForCall(shrinking), false);
+  }
+  shrinking.probe_counter = 0;
+  unsigned probes = 0;
+  unsigned total_probe_cost = 0;
+  for (unsigned i = 0; i < 64u; ++i) {
+    const auto budget = SpinBudgetForCall(shrinking);
+    if (budget != 0) {
+      ++probes;
+      total_probe_cost += budget;
+      if (budget != kSpinProbeNs) {
+        std::fprintf(stderr, "spin: collapsed state used non-probe budget %u\n", budget);
+        return false;
+      }
+    }
+    RecordSpinOutcome(shrinking, budget, false);
+    ++tested;
+  }
+  if (shrinking.budget_ns != 0 || probes != 64u / kSpinProbeEvery ||
+      total_probe_cost != probes * kSpinProbeNs) {
+    std::fprintf(stderr, "spin: steady collapsed probes=%u cost=%u\n", probes,
+                 total_probe_cost);
+    return false;
+  }
+  ++tested;
+
+  SpinWaitState collapsed {};
+  collapsed.budget_ns = 0;
+  collapsed.probe_counter = kSpinProbeEvery - 1u;
+  if (SpinBudgetForCall(collapsed) != 0) {
+    std::fprintf(stderr, "spin: non-probe call spun in collapsed state\n");
+    return false;
+  }
+  RecordSpinOutcome(collapsed, 0u, false);
+  const auto probe = SpinBudgetForCall(collapsed);
+  if (probe != kSpinProbeNs) {
+    std::fprintf(stderr, "spin: expected probe, got %u\n", probe);
+    return false;
+  }
+  RecordSpinOutcome(collapsed, probe, true);
+  if (SpinBudgetForCall(collapsed) <= kSpinProbeNs || SpinBudgetForCall(collapsed) > kSpinMaxNs) {
+    std::fprintf(stderr, "spin: probe hit did not re-arm\n");
+    return false;
+  }
+  tested += 3;
+  (void)total_probe_cost;
+  return true;
+}
 
 int main() {
   // Only a buffer with no recorded commands, no external semaphores and no callback waiting on
@@ -40,6 +142,10 @@ int main() {
       return 1;
     }
     tested += 2;
+  }
+
+  if (!CheckSpinPolicy(tested)) {
+    return 1;
   }
 
   std::printf("CommandSchedulerPolicyTests: %u cases passed\n", tested);

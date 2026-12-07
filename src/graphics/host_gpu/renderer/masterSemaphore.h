@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_MASTERSEMAPHORE_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/spinWaitPolicy.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
@@ -41,6 +42,7 @@ public:
 private:
 	GraphicContext&            m_graphics;
 	vk::Semaphore              m_semaphore = nullptr;
+	SpinWaitState              m_spin {};
 	std::atomic<void*>         m_stall_user {nullptr};
 	std::atomic<StallReporter> m_stall_reporter {nullptr};
 	std::atomic<uint64_t>      m_gpu_tick {0};

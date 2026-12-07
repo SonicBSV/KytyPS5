@@ -65,7 +65,14 @@ void report_fault_read_samples() {
 			               " {}:[0x{:x}+0x{:x}(off=0x{:x})@{} tag=0x{:x}]", w.kind,
 			               w.vaddr, w.size, site.vaddr - w.vaddr, w.tick, w.tag);
 		}
-		const auto symbol = describe_host_rip(site.rip);
+		auto symbol = describe_host_rip(site.rip);
+		if (symbol.empty()) {
+			std::array<char, 192> guest {};
+			if (Common::DebugCounters::DescribeGuestCode(site.rip, guest.data(),
+			                                             guest.size())) {
+				symbol = guest.data();
+			}
+		}
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "ReadbackSample f: {} thr={} tid={} rip=0x{:x} {} addr=0x{:x} "
 		    "dirty=[0x{:x},0x{:x}) near{}={:08x} {:08x} {:08x} {:08x} writers={}\n",
@@ -112,10 +119,10 @@ void report_fault_trace_if_due() {
 	    "FaultTrace 5s: rd={} wr={} wb={}({:.1f}ms) | fast_wr={} sync={}(caller {:.1f}ms) "
 	    "gpurd={} unreg={} cp_clean={} find={:.1f}ms | dl={} empty={} {:.2f}MiB blocked={} "
 	    "wfl={} wait={:.1f}ms(sub={:.1f} sem={:.1f}[f{:.1f} d{:.1f} w{:.1f} o{:.1f}] "
-	    "next={:.1f} done={} lag={}) publish={:.1f}ms | "
+	    "next={:.1f} done={} lag={}) publish={:.1f}ms sp={}/{}({:.1f}us) | "
 	    "qsub={}(skip={} empty={} dl/cp/fl/wb/fin/sw/ot={}/{}/{}/{}/{}/{}/{}) "
 	    "cpu mat/fb/rb/ri/cm={:.1f}/{:.1f}/{:.1f}/{:.1f}/{:.1f}ms "
-	    "stream={}/{}({:.1f}ms) | tex={:.1f}ms heap={:.1f}ms "
+	    "rb=(ob={:.1f} ti={:.1f}/{} up={:.1f}) | tex={:.1f}ms heap={:.1f}ms "
 	    "mprotect={}({:.1f}ms) rewatch={}({:.2f}MiB) hold={}/{}/{} | "
 	    "orig f/s/v/i/d/c/n/w/h/t/u/k/x/o="
 	    "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}\n",
@@ -133,7 +140,15 @@ void report_fault_trace_if_due() {
 	    ms(FaultCounter::DownloadSemaDispatchNs), ms(FaultCounter::DownloadSemaWalkerNs),
 	    ms(FaultCounter::DownloadSemaOtherNs), ms(FaultCounter::DownloadNextNs),
 	    get(FaultCounter::DownloadAlreadyFree), get(FaultCounter::DownloadTickLag),
-	    ms(FaultCounter::DownloadPublishNs), get(FaultCounter::SchedulerSubmits),
+	    ms(FaultCounter::DownloadPublishNs), get(FaultCounter::SemaSpinHits),
+	    get(FaultCounter::SemaSpinMisses),
+	    (get(FaultCounter::SemaSpinHits) + get(FaultCounter::SemaSpinMisses)) != 0
+	        ? static_cast<double>(get(FaultCounter::SemaSpinBudgetSumNs)) /
+	              static_cast<double>(get(FaultCounter::SemaSpinHits) +
+	                                  get(FaultCounter::SemaSpinMisses)) /
+	              1'000.0
+	        : 0.0,
+	    get(FaultCounter::SchedulerSubmits),
 	    get(FaultCounter::SchedulerFlushSkipped), get(FaultCounter::SchedulerEmptySubmits),
 	    get(FaultCounter::SubmitDownload), get(FaultCounter::SubmitGuestSlice),
 	    get(FaultCounter::SubmitFlip), get(FaultCounter::SubmitWriteBack),
@@ -141,8 +156,8 @@ void report_fault_trace_if_due() {
 	    get(FaultCounter::SubmitOther), ms(FaultCounter::MaterializeNs),
 	    ms(FaultCounter::FindBuffersNs), ms(FaultCounter::RebindBuffersNs),
 	    ms(FaultCounter::RebindImagesNs), ms(FaultCounter::CommitBindingsNs),
-	    get(FaultCounter::StreamWaits), get(FaultCounter::StreamPolls),
-	    ms(FaultCounter::StreamWaitNs),
+	    ms(FaultCounter::RebindObtainNs), ms(FaultCounter::RebindTexInvNs),
+	    get(FaultCounter::RebindTexInvCalls), ms(FaultCounter::RebindUploadNs),
 	    ms(FaultCounter::TexInvalidateNs), ms(FaultCounter::HeapInvalidateNs),
 	    get(FaultCounter::PageProtectCalls), ms(FaultCounter::PageProtectNs),
 	    get(FaultCounter::UploadRewatchRanges),
