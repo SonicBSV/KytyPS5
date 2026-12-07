@@ -64,10 +64,15 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
 	using Common::DebugCounters::FaultCounter;
-	constexpr uint64_t fault_size = 1;
+	using Common::DebugCounters::ReadOrigin;
+	const auto         caller_origin = Common::DebugCounters::Detail::t_read_origin;
+	constexpr uint64_t fault_size    = 1;
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
+	// Inline faults on the GPU thread keep an outer caller's scope; otherwise they are faults.
+	Common::DebugCounters::ScopedReadOrigin origin(
+	    caller_origin == ReadOrigin::Other ? ReadOrigin::Fault : caller_origin);
 	if (access == PageFaultAccess::Write) {
 		Common::DebugCounters::AddFault(FaultCounter::WriteFaults);
 	} else {

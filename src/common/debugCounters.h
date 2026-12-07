@@ -91,6 +91,9 @@ enum class FaultCounter {
 	OriginImageHeap,
 	OriginTexView,
 	OriginOther,
+	WriteHoldEntered,
+	WriteHoldKept,
+	WriteHoldExpired,
 	Count
 };
 

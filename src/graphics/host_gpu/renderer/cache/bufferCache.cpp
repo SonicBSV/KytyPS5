@@ -303,22 +303,30 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+	ReadMemoryImpl(vaddr, size, is_write, false);
+}
+
+void BufferCache::ReadExactMemory(uint64_t vaddr, uint64_t size) {
+	ReadMemoryImpl(vaddr, size, false, true);
+}
+
+void BufferCache::ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, bool exact) {
 	using Common::DebugCounters::FaultCounter;
+	EXIT_IF(exact && is_write);
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
 	const bool on_gpu_thread = GuestGpu::IsGpuThread();
+	const auto caller_origin = Common::DebugCounters::Detail::t_read_origin;
 	if (!on_gpu_thread) {
 		Common::DebugCounters::AddFault(FaultCounter::BufferSyncCalls);
 	} else {
 		Common::DebugCounters::AddFault(FaultCounter::BufferGpuThreadCalls);
 	}
-	auto run = [this, vaddr, size, is_write, on_gpu_thread] {
-		Common::DebugCounters::ScopedReadOrigin origin(
-		    on_gpu_thread ? Common::DebugCounters::Detail::t_read_origin
-		                  : Common::DebugCounters::ReadOrigin::Fault);
+	auto run = [this, vaddr, size, is_write, exact, caller_origin] {
+		Common::DebugCounters::ScopedReadOrigin origin(caller_origin);
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			Common::DebugCounters::AddFault(FaultCounter::BufferUnregisteredWrites);
 			return;
@@ -330,10 +338,13 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		}
 		auto& buffer = m_slot_buffers[id];
 		if (IsRegionGpuModified(vaddr, size)) {
+			const auto window = exact ? TRACKER_PAGE_SIZE : DownloadWindowSize;
 			const auto start =
-			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
-			const auto end = std::min(std::max(start + DownloadWindowSize, vaddr + size),
-			                          buffer.CpuAddress() + buffer.Size());
+			    std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
+			const auto end =
+			    std::min(exact ? Common::AlignUp(vaddr + size, window)
+			                   : std::max(start + window, vaddr + size),
+			             buffer.CpuAddress() + buffer.Size());
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}

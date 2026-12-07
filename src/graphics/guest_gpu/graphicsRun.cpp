@@ -704,7 +704,10 @@ void CommandProcessor::SetNumInstances(uint32_t num_instances) {
 
 uint32_t CommandProcessor::NumInstances() {
 	if (m_num_instances_addr != 0) {
-		m_num_instances      = *reinterpret_cast<const uint32_t*>(m_num_instances_addr);
+		Common::DebugCounters::ScopedReadOrigin origin(
+		    Common::DebugCounters::ReadOrigin::IndirectArgs);
+		LibKernel::Memory::ReadGuestMemory(m_num_instances_addr, &m_num_instances,
+		                                   sizeof(m_num_instances));
 		m_num_instances_addr = 0;
 	}
 	return m_num_instances;
@@ -838,9 +841,16 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                     stride_in_bytes < (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 	                                                : sizeof(vk::DrawIndirectCommand)));
 
+	Common::DebugCounters::ScopedReadOrigin read_origin(
+	    Common::DebugCounters::ReadOrigin::IndirectArgs);
+	uint32_t guest_count = 0;
+	if (count_addr != nullptr) {
+		LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(count_addr), &guest_count,
+		                                   sizeof(guest_count));
+	}
 	const auto draw_count = count_addr == nullptr
 	                            ? max_count_or_count
-	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
+	                            : std::min(guest_count, max_count_or_count);
 	if (draw_count == 0) {
 		return;
 	}

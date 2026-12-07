@@ -41,6 +41,7 @@ public:
 					return true;
 				}
 				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+				manager->NoteWriteFault(offset, bytes);
 				return false;
 			}();
 			if (should_flush) {
@@ -83,16 +84,12 @@ public:
 				return;
 			}
 			manager->lock.lock();
-			manager->ForEachModifiedRange<DirtySource::Cpu, true>(
-			    offset, bytes, [&](uint64_t address, uint64_t range_bytes) noexcept {
-				    if (!is_written) {
-					    using Common::DebugCounters::FaultCounter;
-					    Common::DebugCounters::AddFault(FaultCounter::UploadRewatchRanges);
-					    Common::DebugCounters::AddFault(FaultCounter::UploadRewatchBytes,
-					                                    range_bytes);
-				    }
-				    range_func(address, range_bytes);
-			    });
+			if (is_written) {
+				manager->ClearWriteHold(offset, bytes);
+				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
+			} else {
+				manager->ForEachReadUploadRange(offset, bytes, range_func);
+			}
 			if (!is_written) {
 				manager->lock.unlock();
 			}

@@ -500,6 +500,137 @@ void BenchmarkCleanUploads() {
   Release(memory);
 }
 
+using Libs::Graphics::RegionManager;
+
+void UploadReadOnly(MemoryTracker &tracker, uint64_t address, uint64_t size,
+                    uint32_t &ranges, uint64_t &bytes) {
+  tracker.ForEachUploadRange(
+      address, size, false,
+      [&](uint64_t, uint64_t upload_bytes) noexcept {
+        ranges++;
+        bytes += upload_bytes;
+      },
+      []() noexcept {});
+}
+
+void FastWriteFault(MemoryTracker &tracker, uint64_t address, uint64_t size,
+                    uint32_t &flushes) {
+  tracker.InvalidateRegion(address, size, [&] { flushes++; });
+}
+
+void TestRepeatedWriteFaultHold() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(2);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  uint32_t ranges = 0;
+  uint32_t flushes = 0;
+  uint64_t bytes = 0;
+
+  for (uint32_t cycle = 0; cycle < RegionManager::kWriteHoldFaults; cycle++) {
+    UploadReadOnly(tracker, address + 16, 32, ranges, bytes);
+    Check(ranges == cycle + 1 && bytes == uint64_t{cycle + 1} * page_size &&
+              !tracker.IsRegionCpuModified(address, page_size) &&
+              Protection(memory) == PAGE_READONLY,
+          "qualifying cycle did not clear CPU dirtiness and arm write watch");
+    FastWriteFault(tracker, address + 16, 32, flushes);
+    Check(flushes == 0 && tracker.IsRegionCpuModified(address, page_size) &&
+              IsWritable(memory),
+          "qualifying write fault took the GPU flush path");
+  }
+
+  // Held uploads still copy every byte (even writes made directly while writable),
+  // but neither re-arm write watch nor clear CPU dirtiness until the budget expires.
+  ResetProtectionLog();
+  for (uint32_t held = 0; held < RegionManager::kWriteHoldUploads - 1; held++) {
+    memory[24] = static_cast<uint8_t>(held + 1); // No fault, no InvalidateRegion.
+    const auto before_ranges = ranges;
+    const auto before_bytes = bytes;
+    UploadReadOnly(tracker, address + 16, 32, ranges, bytes);
+    Check(ranges == before_ranges + 1 && bytes == before_bytes + page_size &&
+              tracker.IsRegionCpuModified(address, page_size) &&
+              IsWritable(memory),
+          "held upload skipped un-signaled CPU bytes or re-armed write watch");
+  }
+  Check(g_protection_calls == 0, "held uploads issued mprotect calls");
+
+  // The final held upload synced CPU memory, so expiry clears dirtiness and re-arms watch once.
+  UploadReadOnly(tracker, address + 16, 32, ranges, bytes);
+  Check(!tracker.IsRegionCpuModified(address, page_size) &&
+            Protection(memory) == PAGE_READONLY &&
+            Protection(memory + page_size) == PAGE_READWRITE &&
+            g_protection_calls == 1 &&
+            g_protection_log[0].address == address &&
+            g_protection_log[0].size == page_size,
+        "hold expiry did not restore ordinary write tracking on one page");
+
+  // An idle page now costs nothing; if writes resume, one fault re-enters hold.
+  const auto idle_ranges = ranges;
+  UploadReadOnly(tracker, address + 16, 32, ranges, bytes);
+  Check(ranges == idle_ranges && g_protection_calls == 1,
+        "expired idle page kept re-uploading");
+  FastWriteFault(tracker, address + 16, 32, flushes);
+  Check(flushes == 0 && IsWritable(memory),
+        "resumed write after expiry did not release watch");
+  ResetProtectionLog();
+  UploadReadOnly(tracker, address + 16, 32, ranges, bytes);
+  Check(tracker.IsRegionCpuModified(address, page_size) && IsWritable(memory) &&
+            g_protection_calls == 0,
+        "still-hot page did not re-enter hold after expiry");
+
+  // Neighboring cold page uploaded together with a held page still gets its watch.
+  tracker.MarkRegionAsCpuModified(address + page_size + 8, 16);
+  ResetProtectionLog();
+  UploadReadOnly(tracker, address, page_size * 2, ranges, bytes);
+  Check(IsWritable(memory) &&
+            tracker.IsRegionCpuModified(address, page_size) &&
+            Protection(memory + page_size) == PAGE_READONLY &&
+            !tracker.IsRegionCpuModified(address + page_size, page_size) &&
+            g_protection_calls == 1 &&
+            g_protection_log[0].address == address + page_size &&
+            g_protection_log[0].size == page_size,
+        "mixed held/cold upload disturbed per-page watch ownership");
+
+  tracker.MarkRegionAsCpuModified(address, page_size * 2);
+  Release(memory);
+}
+
+void TestWriteHoldGpuTakeover() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(1);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  uint32_t ranges = 0;
+  uint32_t flushes = 0;
+  uint64_t bytes = 0;
+
+  for (uint32_t cycle = 0; cycle < RegionManager::kWriteHoldFaults; cycle++) {
+    UploadReadOnly(tracker, address, page_size, ranges, bytes);
+    FastWriteFault(tracker, address + 4, 8, flushes);
+  }
+  UploadReadOnly(tracker, address, page_size, ranges, bytes);
+  Check(tracker.IsRegionCpuModified(address, page_size) && IsWritable(memory),
+        "takeover setup did not hold the hot page");
+
+  // GPU writes cancel hold: CPU and GPU ownership stay mutually exclusive, and releasing
+  // GPU ownership restores an ordinary balanced write watcher.
+  MarkGpuModified(tracker, address + 16, 32);
+  Check(tracker.IsRegionGpuModified(address, page_size) &&
+            !tracker.IsRegionCpuModified(address, page_size) &&
+            Protection(memory) == PAGE_NOACCESS,
+        "GPU takeover left held CPU dirtiness behind");
+  tracker.UnmarkRegionAsGpuModified(address, page_size);
+  Check(!tracker.IsRegionGpuModified(address, page_size) &&
+            !tracker.IsRegionCpuModified(address, page_size) &&
+            Protection(memory) == PAGE_READONLY,
+        "GPU release did not restore a single write watcher");
+  tracker.MarkRegionAsCpuModified(address, page_size);
+  Check(IsWritable(memory), "balanced watcher did not release after takeover");
+  Release(memory);
+}
+
 void TestRangeInvalidation() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
@@ -1234,6 +1365,8 @@ int main(int argc, char **argv) {
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();
   TestCleanUploadPreservesOwnership();
+  TestRepeatedWriteFaultHold();
+  TestWriteHoldGpuTakeover();
   TestRangeInvalidation();
   TestGpuReacquisitionAfterInvalidation();
   TestGpuDirtyBits();

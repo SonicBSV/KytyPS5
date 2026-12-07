@@ -2,9 +2,11 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <utility>
@@ -77,6 +79,17 @@ static_assert(std::atomic_uint32_t::is_always_lock_free);
 
 class RegionManager final {
 public:
+	// Pages rewritten right after this many read-only uploads stay CPU-dirty and writable for a
+	// bounded number of uploads instead of paying a write fault + two mprotects every bind.
+	static constexpr uint8_t kWriteHoldFaults  = 3;
+	static constexpr uint8_t kWriteHoldUploads = 32;
+
+private:
+	// Below kHoldBit: consecutive fast write faults. Otherwise held, with uploads left in low bits.
+	static constexpr uint8_t kHoldBit = 0x80;
+	static_assert(kWriteHoldFaults < kHoldBit && kWriteHoldUploads < kHoldBit);
+
+public:
 	RegionManager(PageManager& page_manager, uint64_t cpu_addr)
 	    : m_page_manager(page_manager), m_cpu_addr(cpu_addr) {
 		m_cpu_dirty.Fill();
@@ -109,6 +122,79 @@ public:
 			UpdateProtection<!enable, false>(changed);
 		} else {
 			UpdateProtection<enable, true>(changed);
+		}
+	}
+
+	// Called under lock after a CPU-clean write fault released this region's write watch.
+	void NoteWriteFault(uint64_t offset, uint64_t size) noexcept {
+		using Common::DebugCounters::FaultCounter;
+		const auto [start, end] = GetPageRange(offset, size);
+		for (size_t page = start; page < end; ++page) {
+			auto& state = m_write_state[page];
+			if (state >= kHoldBit) {
+				state = kHoldBit | kWriteHoldUploads;
+			} else if (++state >= kWriteHoldFaults) {
+				state = kHoldBit | kWriteHoldUploads;
+				m_write_held.Set(page);
+				Common::DebugCounters::AddFault(FaultCounter::WriteHoldEntered);
+			}
+		}
+	}
+
+	// GPU writes must leave CPU-clean ownership and restore a single ordinary write watcher.
+	void ClearWriteHold(uint64_t offset, uint64_t size) noexcept {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (!m_write_held.Any(start, end)) {
+			return;
+		}
+		for (size_t page = start; page < end; ++page) {
+			if (m_write_held.Get(page)) {
+				m_write_held.Unset(page);
+				m_write_state[page] = 0;
+			}
+		}
+	}
+
+	// Read-only upload: held pages are still copied on every bind (CPU writes no longer fault),
+	// stay CPU-dirty, and skip re-arming write watch until their bounded upload budget expires.
+	template <typename Func>
+	void ForEachReadUploadRange(uint64_t offset, uint64_t size, Func&& func) {
+		using Common::DebugCounters::FaultCounter;
+		const auto [start, end] = GetPageRange(offset, size);
+		if (!m_cpu_dirty.Any(start, end)) {
+			return;
+		}
+		RegionBits mask(m_cpu_dirty, start, end);
+		RegionBits rewatch(mask, start, end);
+		if (m_write_held.Any(start, end)) {
+			for (const auto [first, last]: mask) {
+				for (size_t page = first; page < last; ++page) {
+					if (!m_write_held.Get(page)) {
+						continue;
+					}
+					auto& state = m_write_state[page];
+					EXIT_IF(state <= kHoldBit);
+					if (--state == kHoldBit) {
+						// This upload synced CPU bytes, so clearing + watching is exact.
+						m_write_held.Unset(page);
+						state = kWriteHoldFaults - 1;
+						Common::DebugCounters::AddFault(FaultCounter::WriteHoldExpired);
+					} else {
+						rewatch.Unset(page);
+						Common::DebugCounters::AddFault(FaultCounter::WriteHoldKept);
+					}
+				}
+			}
+		}
+		for (const auto [first, last]: rewatch) {
+			m_cpu_dirty.UnsetRange(first, last);
+			Common::DebugCounters::AddFault(FaultCounter::UploadRewatchRanges);
+			Common::DebugCounters::AddFault(FaultCounter::UploadRewatchBytes,
+			                                (last - first) * TRACKER_PAGE_SIZE);
+		}
+		UpdateProtection<true, false>(rewatch);
+		for (const auto [first, last]: mask) {
+			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
 	}
 
@@ -171,6 +257,8 @@ private:
 	uint64_t     m_cpu_addr = 0;
 	RegionBits   m_cpu_dirty;
 	RegionBits   m_gpu_dirty;
+	RegionBits   m_write_held;
+	std::array<uint8_t, TRACKER_REGION_PAGES> m_write_state {};
 };
 
 } // namespace Libs::Graphics
