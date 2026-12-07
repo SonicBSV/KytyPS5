@@ -24,6 +24,8 @@ struct Profile {
 	bool relaxed_float = false;
 	// Ray queries: recognized traversal loops trace the dispatch's host TLAS.
 	bool ray_query = false;
+	// Publish wave-local LDS stores at S_WAITCNT lgkmcnt(0) in LDS-writing workgroup shaders.
+	bool lds_wait_barrier = false;
 };
 
 inline constexpr Profile DefaultProfile {};

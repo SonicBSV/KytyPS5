@@ -178,7 +178,10 @@ private:
 	uint8_t          m_next_touch_id = 1;
 	// The game's last requests, re-sent when their intensity setting changes.
 	std::array<uint8_t, 2> m_vibration {};
-	uint64_t               m_vibration_until = 0;
+	uint64_t               m_vibration_until   = 0;
+	bool                   m_vibration_nonzero = false;
+	std::array<uint8_t, 3> m_last_lightbar {};
+	bool                   m_lightbar_valid = false;
 	PadTriggerEffectParam  m_trigger_effect {};
 	PadTriggerEffectStateInformation m_trigger_state {};
 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
@@ -536,6 +539,9 @@ void GameController::SetDevices(int active_id) {
 	m_next_touch_id = 1;
 	m_vibration          = {};
 	m_vibration_until    = 0;
+	m_vibration_nonzero  = false;
+	m_last_lightbar      = {};
+	m_lightbar_valid     = false;
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
 }
@@ -867,8 +873,17 @@ static void StopHostPad(SDL_Gamepad* pad) {
 
 void GameController::SetVibration(uint8_t large_motor, uint8_t small_motor) {
 	Common::LockGuard lock(m_mutex);
-	m_vibration       = {large_motor, small_motor};
-	m_vibration_until = SDL_GetTicks() + RUMBLE_DURATION_MS;
+	// Many titles submit {0, 0} every frame while idle; repeated stops only spam HID output
+	// reports (and DualSense haptics state) without changing the pad.
+	if (large_motor == 0 && small_motor == 0 && !m_vibration_nonzero) {
+		m_vibration       = {};
+		m_vibration_until = 0;
+		return;
+	}
+	const bool nonzero  = large_motor != 0 || small_motor != 0;
+	m_vibration         = {large_motor, small_motor};
+	m_vibration_until   = nonzero ? SDL_GetTicks() + RUMBLE_DURATION_MS : 0;
+	m_vibration_nonzero = nonzero;
 	ApplyVibration();
 }
 
@@ -913,9 +928,15 @@ void GameController::SetLightBar(uint8_t r, uint8_t g, uint8_t b) {
 		g = (*color)[1];
 		b = (*color)[2];
 	}
+	const std::array<uint8_t, 3> rgb {r, g, b};
+	if (m_lightbar_valid && m_last_lightbar == rgb) {
+		return;
+	}
 	if (auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
 	    pad != nullptr) {
 		SetHostPadLED(pad, r, g, b);
+		m_last_lightbar  = rgb;
+		m_lightbar_valid = true;
 	}
 }
 

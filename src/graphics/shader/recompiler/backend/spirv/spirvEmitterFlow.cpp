@@ -853,6 +853,29 @@ void EmitStoreCompletion(EmitterState& state) {
 	                          ConstantU32(state, spv::MemorySemanticsReleaseMask | memory));
 }
 
+void EmitLdsWaitBarrier(EmitterState& state) {
+	if (!state.profile.lds_wait_barrier || !state.writes_lds ||
+	    ShaderWorkgroupInput(state.program.stage, state.input_info) == nullptr) {
+		return;
+	}
+	const auto memory = state.lds_storage_class == spv::StorageClassStorageBuffer
+	                        ? spv::MemorySemanticsUniformMemoryMask
+	                        : spv::MemorySemanticsWorkgroupMemoryMask;
+	const auto semantics = spv::MemorySemanticsAcquireReleaseMask | memory;
+	if (StoreCompletionNeedsMemoryOnly(state)) {
+		// Loop and non-uniform waits order LDS without an execution rendezvous that could
+		// deadlock lanes that have not left the divergent region.
+		state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeWorkgroup),
+		                          ConstantU32(state, semantics));
+		return;
+	}
+	// Lanes publish wave-local reductions and read neighbours right after lgkmcnt(0).
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
+	                          ConstantU32(state, spv::ScopeWorkgroup),
+	                          ConstantU32(state, semantics));
+}
+
 void EmitDataCacheInvalidate(EmitterState& state) {
 	// RDNA2 GL0/GL1 invalidation makes vector memory visible without a workgroup rendezvous.
 	state.builder.AddFunction(

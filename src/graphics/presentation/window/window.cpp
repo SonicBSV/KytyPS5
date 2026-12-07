@@ -804,6 +804,13 @@ static void WindowCreate(WindowContext& context) {
 	if (std::getenv("SDL_ENABLE_GTK") == nullptr) {
 		SDL_SetHint("SDL_ENABLE_GTK", "0");
 	}
+	// SDL3's Linux libudev HIDAPI monitor watches every udev subsystem: unrelated USB churn
+	// re-enumerates HID devices under SDL_LockJoysticks (~1 s stalls in guest pad calls).
+	// hidraw inotify keeps USB/BT hotplug without that monitor; user env still wins.
+	// SDL_HIDAPI_LIBUSB stays untouched (opt-in only) so USB DualSense keeps its default path.
+	if (std::getenv("SDL_HIDAPI_UDEV") == nullptr) {
+		SDL_SetHint(SDL_HINT_HIDAPI_UDEV, "0");
+	}
 #endif
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
 		EXIT("%s\n", SDL_GetError());

@@ -246,6 +246,7 @@ private:
 	                    IR::ValueOpcode compare_opcode);
 	void EmitControlNop();
 	void S_WAITCNT_VSCNT(const Decoder::Instruction& inst);
+	void S_WAITCNT(const Decoder::Instruction& inst);
 	void S_BARRIER();
 	void S_SENDMSG(const Decoder::Instruction& inst);
 	void S_TTRACEDATA();

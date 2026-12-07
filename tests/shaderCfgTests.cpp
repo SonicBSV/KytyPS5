@@ -18,6 +18,7 @@
 #include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/frontend/translate/Translator.h"
 #include "graphics/shader/recompiler/ir/IREmitter.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
@@ -2141,6 +2142,204 @@ void TestLoopStoreCompletion() {
               mixed_source.find("OpControlBarrier", barrier + 1) == std::string::npos,
           "post-loop store wait must keep its single subgroup publication barrier");
   }
+}
+
+void TestLdsWaitBarrier() {
+  using namespace ShaderRecompiler;
+  static const Spirv::Profile wait_profile = [] {
+    Spirv::Profile profile{};
+    profile.lds_wait_barrier = true;
+    return profile;
+  }();
+
+  // StoreHeader serializes Spirv::Profile: cached runs with and without the flag must never mix.
+  Spirv::Profile default_profile{};
+  IR::Writer off_header, on_header;
+  IR::IoAll(off_header, default_profile);
+  IR::IoAll(on_header, wait_profile);
+  Spirv::Profile roundtrip{};
+  IR::Reader reader{on_header.bytes};
+  IR::IoAll(reader, roundtrip);
+  Check(off_header.bytes != on_header.bytes && reader.ok && roundtrip.lds_wait_barrier,
+        "store header ignored or lost lds_wait_barrier");
+
+  // Issue #1458: lanes write wave reductions to LDS and read neighbours right after
+  // S_WAITCNT lgkmcnt(0), without S_BARRIER between the store and the load.
+  const std::array publication = {
+      EncodeVop1(0x01, 0, 128),                       // v_mov_b32 v0, 0 (LDS address)
+      EncodeVop1(0x01, 1, 129),                       // v_mov_b32 v1, 1 (value)
+      EncodeDs0(0x0d, 0), EncodeDs1(0, 1, 0),         // ds_write_b32 v0, v1
+      EncodeSopp(0x0c, 0x007f),                       // s_waitcnt lgkmcnt(0)
+      EncodeDs0(0x36, 0), EncodeDs1(2, 0, 0),         // ds_read_b32 v2, v0
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(2, 0, 0), // buffer_store_dword v2
+      EncodeSopp(0x01),
+  };
+  const std::array sopk_publication = {
+      EncodeVop1(0x01, 0, 128),
+      EncodeVop1(0x01, 1, 129),
+      EncodeDs0(0x0d, 0), EncodeDs1(0, 1, 0),
+      EncodeSopk(0x1a, 125, 0),                       // s_waitcnt_lgkmcnt null, 0
+      EncodeDs0(0x36, 0), EncodeDs1(2, 0, 0),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(2, 0, 0),
+      EncodeSopp(0x01),
+  };
+
+  for (const bool lds_storage : {false, true}) {
+    for (const uint32_t wave_size : {32u, 64u}) {
+      for (const uint32_t host_subgroup : {wave_size == 64u ? 32u : wave_size, wave_size}) {
+        auto options = MakeCompileOptions(ShaderType::Compute);
+        options.emit_debug_info = false;
+        options.wave_size = wave_size;
+        options.profile = &wait_profile;
+        ShaderComputeInputInfo compute{};
+        compute.threads_num[0] = compute.wave_size = wave_size;
+        compute.threads_num[1] = compute.threads_num[2] = 1;
+        compute.host_subgroup_size = host_subgroup;
+        compute.lds_storage = lds_storage;
+        options.input_info.compute = &compute;
+
+        auto off_options = options;
+        static const Spirv::Profile off_profile{};
+        off_options.profile = &off_profile;
+        const auto off = RecompileForTest(publication, off_options);
+        CheckSpirvBinaryValidates(off.spirv);
+        Check(off.ir_dump.find("LdsWaitBarrier") != std::string::npos &&
+                  DisassembleSpirvBinary(off.spirv).find("OpControlBarrier") ==
+                      std::string::npos &&
+                  DisassembleSpirvBinary(off.spirv).find("OpMemoryBarrier") ==
+                      std::string::npos,
+              "disabled LDS wait barrier changed SPIR-V or lost its IR marker");
+
+        for (const auto code : {std::span<const uint32_t>(publication),
+                                std::span<const uint32_t>(sopk_publication)}) {
+          const auto result = RecompileForTest(code, options);
+          CheckSpirvBinaryValidates(result.spirv);
+          const auto source = DisassembleSpirvBinary(result.spirv);
+          // AcquireRelease | (WorkgroupMemory 0x100 or UniformMemory 0x40).
+          const auto expected = lds_storage
+                                    ? std::string("OpControlBarrier %uint_3 %uint_2 %uint_72")
+                                    : std::string("OpControlBarrier %uint_3 %uint_2 %uint_264");
+          const auto store = source.find("OpStore");
+          const auto barrier = source.find(expected);
+          const auto load = source.find("OpLoad", store);
+          Check(store != std::string::npos && barrier != std::string::npos &&
+                    load != std::string::npos && store < barrier && barrier < load &&
+                    source.find("OpControlBarrier", barrier + 1) == std::string::npos &&
+                    source.find("OpMemoryBarrier") == std::string::npos &&
+                    SpirvContainsCapability(result.spirv, 61),
+                "converged lgkmcnt(0) did not publish LDS once between store and load");
+        }
+
+        // Read-only LDS has nothing of this wave to publish.
+        const std::array read_only = {
+            EncodeVop1(0x01, 0, 128),
+            EncodeDs0(0x36, 0), EncodeDs1(2, 0, 0),
+            EncodeSopp(0x0c, 0x007f),
+            EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(2, 0, 0),
+            EncodeSopp(0x01),
+        };
+        const auto read_result = RecompileForTest(read_only, options);
+        CheckSpirvBinaryValidates(read_result.spirv);
+        const auto read_source = DisassembleSpirvBinary(read_result.spirv);
+        Check(read_source.find("OpControlBarrier") == std::string::npos &&
+                  read_source.find("OpMemoryBarrier") == std::string::npos,
+              "read-only LDS shader paid for an LDS wait barrier");
+      }
+    }
+  }
+
+  // vmcnt(0) or expcnt(0) with lgkmcnt non-zero, and saturating lgkmcnt(63), wait for no LDS op.
+  auto filter_options = MakeCompileOptions(ShaderType::Compute);
+  filter_options.emit_debug_info = false;
+  filter_options.profile = &wait_profile;
+  ShaderComputeInputInfo filter_compute{};
+  filter_compute.threads_num[0] = filter_compute.wave_size = 64;
+  filter_compute.threads_num[1] = filter_compute.threads_num[2] = 1;
+  filter_options.input_info.compute = &filter_compute;
+  for (const uint32_t word : {EncodeSopp(0x0c, 0x0100), EncodeSopp(0x0c, 0x3f00),
+                              EncodeSopk(0x1a, 125, 1), EncodeSopk(0x1a, 125, 63),
+                              EncodeSopk(0x18, 125, 0), EncodeSopk(0x19, 125, 0)}) {
+    const std::array code = {
+        EncodeVop1(0x01, 0, 128),
+        EncodeVop1(0x01, 1, 129),
+        EncodeDs0(0x0d, 0), EncodeDs1(0, 1, 0),
+        word,
+        EncodeSopp(0x01),
+    };
+    const auto result = RecompileForTest(code, filter_options);
+    CheckSpirvBinaryValidates(result.spirv);
+    const auto source = DisassembleSpirvBinary(result.spirv);
+    Check(result.ir_dump.find("LdsWaitBarrier") == std::string::npos &&
+              source.find("OpControlBarrier") == std::string::npos &&
+              source.find("OpMemoryBarrier") == std::string::npos,
+          "non-zero or non-LGKM wait count became an LDS wait barrier");
+  }
+
+  // A per-lane loop cannot rendezvous the subgroup; order LDS memory only inside the loop and
+  // keep a single subgroup publication once execution has reconverged after loop exit.
+  auto loop_options = filter_options;
+  loop_options.profile = &wait_profile;
+  std::vector<uint32_t> loop_code = {
+      EncodeVop1(0x01, 10, 129),                      // v_mov_b32 v10, 1
+      EncodeVopc(0xd5, 128, 10),                      // loop: v_cmpx_ne_u32 exec, 0, v10
+      EncodeSopp(0x08, 0),                            // s_cbranch_execz done (patched)
+      EncodeVop1(0x01, 0, 128),
+      EncodeVop1(0x01, 1, 256 + 10),
+      EncodeDs0(0x0d, 0), EncodeDs1(0, 1, 0),         // ds_write_b32 v0, v1
+      EncodeSopp(0x0c, 0x007f),                       // s_waitcnt lgkmcnt(0)
+      EncodeVop1(0x01, 10, 128),                      // v_mov_b32 v10, 0
+      EncodeSopp(0x02, -9),                           // s_branch loop
+  };
+  const size_t done = loop_code.size();
+  loop_code[2] = EncodeSopp(0x08, static_cast<uint32_t>(done - 3u));
+  std::vector<uint32_t> loop_only_code = loop_code;
+  loop_only_code.push_back(EncodeSopp(0x01));
+  const auto loop_only = RecompileForTest(loop_only_code, loop_options);
+  CheckSpirvBinaryValidates(loop_only.spirv);
+  const auto loop_source = DisassembleSpirvBinary(loop_only.spirv);
+  Check(loop_source.find("OpLoopMerge") != std::string::npos &&
+            loop_source.find("OpMemoryBarrier %uint_2 %uint_264") != std::string::npos &&
+            loop_source.find("OpControlBarrier") == std::string::npos,
+        "loop lgkmcnt(0) must fence LDS memory without a subgroup execution rendezvous");
+
+  loop_code.insert(loop_code.end(), {
+      EncodeVop1(0x01, 0, 128),
+      EncodeVop1(0x01, 1, 129),
+      EncodeDs0(0x0d, 0), EncodeDs1(0, 1, 0),
+      EncodeSopp(0x0c, 0x007f),
+      EncodeDs0(0x36, 0), EncodeDs1(2, 0, 0),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(2, 0, 0),
+      EncodeSopp(0x01),
+  });
+  const auto after_loop = RecompileForTest(loop_code, loop_options);
+  CheckSpirvBinaryValidates(after_loop.spirv);
+  const auto after_source = DisassembleSpirvBinary(after_loop.spirv);
+  const auto fence = after_source.find("OpMemoryBarrier %uint_2 %uint_264");
+  const auto rendezvous = after_source.find("OpControlBarrier %uint_3 %uint_2 %uint_264");
+  Check(fence != std::string::npos && rendezvous != std::string::npos &&
+            fence < rendezvous &&
+            after_source.find("OpControlBarrier", rendezvous + 1) == std::string::npos,
+        "post-loop lgkmcnt(0) lost its single subgroup LDS publication barrier");
+
+  // Independent vertex invocations have no workgroup LDS to synchronize.
+  const std::array vertex_code = {
+      EncodeVop1(0x01, 0, 128),
+      EncodeVop1(0x01, 1, 129),
+      EncodeDs0(0x0d, 0), EncodeDs1(0, 1, 0),
+      EncodeSopp(0x0c, 0x007f),
+      EncodeSopp(0x01),
+  };
+  const auto vertex = RecompileForTest(vertex_code, [] {
+    auto opts = MakeCompileOptions(ShaderType::Vertex);
+    opts.emit_debug_info = false;
+    opts.profile = &wait_profile;
+    return opts;
+  }());
+  CheckSpirvBinaryValidates(vertex.spirv);
+  const auto vertex_source = DisassembleSpirvBinary(vertex.spirv);
+  Check(vertex_source.find("OpControlBarrier") == std::string::npos &&
+            vertex_source.find("OpMemoryBarrier") == std::string::npos,
+        "vertex lgkmcnt(0) emitted a workgroup LDS barrier");
 }
 
 void TestSopkCompareImmediateExtension() {
@@ -13857,6 +14056,7 @@ int main() {
   TestNativeDataCacheInvalidation();
   TestNativeStoreCompletion();
   TestLoopStoreCompletion();
+  TestLdsWaitBarrier();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();

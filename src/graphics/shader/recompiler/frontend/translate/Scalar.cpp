@@ -29,7 +29,7 @@ void Translator::EmitScalar(const Decoder::Instruction& inst) {
 			return;
 		case O::S_SETREG_B32: EmitControlNop(); return;
 		case O::S_WAITCNT_VSCNT: S_WAITCNT_VSCNT(inst); return;
-		case O::S_WAITCNT: return;
+		case O::S_WAITCNT: S_WAITCNT(inst); return;
 
 		case O::S_AND_SAVEEXEC_B32:
 			S_SAVEEXEC(inst, IR::ValueOpcode::LogicalAnd, false, false, false);

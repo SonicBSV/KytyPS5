@@ -179,6 +179,19 @@ void Translator::S_WAITCNT_VSCNT(const Decoder::Instruction& inst) {
 	if (count == 0u) ir.Emit(IR::ValueOpcode::StoreCompletion);
 }
 
+void Translator::S_WAITCNT(const Decoder::Instruction& inst) {
+	// RDNA2 SOPP packs LGKMCNT[5:0] at simm16[13:8]; SOPK S_WAITCNT_LGKMCNT takes it in
+	// simm16[5:0]. 63 saturates the counter and waits for nothing; only zero drains LDS.
+	const bool lgkm_zero =
+	    inst.family == Decoder::Family::SOPP
+	        ? ((inst.src0.value >> 8u) & 0x3fu) == 0u
+	        : inst.family == Decoder::Family::SOPK && inst.opcode_id == 0x1au &&
+	              (inst.src0.value & 0x3fu) == 0u;
+	if (lgkm_zero) {
+		ir.Emit(IR::ValueOpcode::LdsWaitBarrier);
+	}
+}
+
 void Translator::S_BARRIER() {
 	ir.Emit(IR::ValueOpcode::Barrier);
 }

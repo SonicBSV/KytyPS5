@@ -96,6 +96,7 @@ bool HasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::SetTessellationAttribute:
 		case ValueOpcode::MeshAllocate:
 		case ValueOpcode::StoreCompletion:
+		case ValueOpcode::LdsWaitBarrier:
 		case ValueOpcode::DataCacheInvalidate:
 		case ValueOpcode::RayQueryInitialize:
 		case ValueOpcode::RayQueryProceed:

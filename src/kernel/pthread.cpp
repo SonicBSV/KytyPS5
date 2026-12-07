@@ -49,6 +49,7 @@
 #include <fmt/format.h>
 #include <pthread_time.h>
 #elif !defined(__APPLE__)
+#include <fcntl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -394,7 +395,7 @@ struct PthreadPrivate {
 	int                   unique_id;
 	std::atomic_bool      detached;
 	std::atomic<PthreadState> state {PthreadState::Retired};
-	uint64_t              host_thread_id;
+	std::atomic<uint64_t> host_thread_id {0};
 	uintptr_t             guest_host_rbx;
 	uintptr_t             guest_host_rsp;
 	uintptr_t             guest_host_rbp;
@@ -3042,7 +3043,7 @@ Pthread PthreadSwapSelfForSignal(Pthread thread) {
 }
 
 uint64_t PthreadGetHostThreadId(Pthread thread) {
-	return thread != nullptr ? thread->host_thread_id : 0;
+	return thread != nullptr ? thread->host_thread_id.load(std::memory_order_acquire) : 0;
 }
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
@@ -3173,7 +3174,7 @@ static void* RunThread(void* arg) {
 #else
 	os_thread_id = GetHostThreadId();
 #endif
-	thread->host_thread_id = os_thread_id;
+	thread->host_thread_id.store(os_thread_id, std::memory_order_release);
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	// A thread created inside a guest signal handler starts with the dispatch signal blocked.
 	Common::HostException::SetGuestSignalDispatchBlocked(false);
@@ -3606,6 +3607,21 @@ int KYTY_SYSV_ABI PthreadRename(Pthread thread, const char* name) {
 	}
 
 	thread->name = std::string(name);
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && !defined(__APPLE__)
+	// Titles often rename threads after creation; mirror the name into /proc comm so top -H,
+	// perf and host stack samples can tell guest threads apart. Unlike pthread_setname_np,
+	// /proc/self/task/<tid>/comm also names another live thread of this process.
+	if (const auto tid = thread->host_thread_id.load(std::memory_order_acquire); tid != 0) {
+		char path[64];
+		std::snprintf(path, sizeof(path), "/proc/self/task/%" PRIu64 "/comm", tid);
+		if (const int fd = ::open(path, O_WRONLY | O_CLOEXEC); fd >= 0) {
+			const auto length  = std::min<size_t>(std::strlen(name), 15);
+			const auto written = ::write(fd, name, length);
+			(void)written;
+			::close(fd);
+		}
+	}
+#endif
 
 	return OK;
 }

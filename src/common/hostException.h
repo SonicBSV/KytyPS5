@@ -5,7 +5,7 @@
 
 namespace Common::HostException {
 
-enum class ExceptionType { Unknown, AccessViolation, IllegalInstruction };
+enum class ExceptionType { Unknown, AccessViolation, IllegalInstruction, GeneralProtection };
 
 enum class AccessViolationType { Unknown, Read, Write, Execute };
 
@@ -31,6 +31,10 @@ struct ExceptionInfo {
 	uint64_t            r14                    = 0;
 	uint64_t            r15                    = 0;
 	uint32_t            native_code            = 0;
+	// x86 trap vector (14 = #PF, 13 = #GP), hardware error code, and POSIX si_code when available.
+	uint32_t            trap_number            = 0;
+	uint64_t            error_code             = 0;
+	int32_t             signal_code            = 0;
 	// Platform-specific mutable context, valid only for the duration of the handler call.
 	void* native_context = nullptr;
 };
@@ -40,6 +44,11 @@ using Handler = bool (*)(const ExceptionInfo&);
 bool InstallHandler(Handler handler);
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+// Only x86 #PF (trap 14) carries page-fault read/write/fetch bits in error_code. Guest `int N`
+// arrives as #GP (trap 13, error_code = N << 3 | 2) and SIGBUS alignment faults as #AC (trap 17);
+// neither may enter GPU page-fault tracking.
+void ClassifyLinuxSignal(int signal_number, int signal_code, uint64_t trap_number,
+                         uint64_t error_code, uint64_t fault_addr, ExceptionInfo& info);
 bool InitializeThreadSignalStack();
 // The host signal that delivers guest signals. Fault handling blocks it, so a guest handler runs
 // only once the faulting instruction is resolved.

@@ -86,6 +86,72 @@ TEST(HostException, TheFirstHandlerStaysInstalledAndResolvesFaults) {
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+TEST(HostException, LinuxTrapClassificationSeparatesPageFaultsFromGpAndAlignment) {
+	namespace HE = Common::HostException;
+	using Type   = HE::ExceptionType;
+	using Access = HE::AccessViolationType;
+
+	HE::ExceptionInfo info {};
+	HE::ClassifyLinuxSignal(SIGSEGV, SEGV_ACCERR, 14, 0x2, 0x12345000, info);
+	EXPECT_EQ(info.type, Type::AccessViolation);
+	EXPECT_EQ(info.access_violation_type, Access::Write);
+	EXPECT_EQ(info.access_violation_vaddr, 0x12345000u);
+	EXPECT_EQ(info.trap_number, 14u);
+
+	HE::ClassifyLinuxSignal(SIGSEGV, SEGV_MAPERR, 14, 0x0, 0x12345000, info);
+	EXPECT_EQ(info.type, Type::AccessViolation);
+	EXPECT_EQ(info.access_violation_type, Access::Read);
+
+	HE::ClassifyLinuxSignal(SIGSEGV, SEGV_ACCERR, 14, 0x14, 0x12345000, info);
+	EXPECT_EQ(info.type, Type::AccessViolation);
+	EXPECT_EQ(info.access_violation_type, Access::Execute);
+
+	// Guest `int 0x41` arrives as #GP with IDT error code (0x41 << 3) | 2 = 0x20a. Its low
+	// bits look like a write if decoded as a #PF error code, and si_addr is not a data address.
+	HE::ClassifyLinuxSignal(SIGSEGV, SI_KERNEL, 13, 0x20a, 0, info);
+	EXPECT_EQ(info.type, Type::GeneralProtection);
+	EXPECT_NE(info.type, Type::AccessViolation);
+	EXPECT_EQ(info.trap_number, 13u);
+	EXPECT_EQ(info.error_code, 0x20au);
+	EXPECT_EQ(info.signal_code, SI_KERNEL);
+	EXPECT_EQ(info.access_violation_vaddr, 0u);
+
+	HE::ClassifyLinuxSignal(SIGSEGV, SI_KERNEL, 13, 0x0, 0, info);
+	EXPECT_EQ(info.type, Type::GeneralProtection);
+
+	// #AC (trap 17) has no x86 #PF write/fetch bits in REG_ERR; never feed it to GPU tracking.
+	HE::ClassifyLinuxSignal(SIGBUS, BUS_ADRALN, 17, 0x0, 0xdead, info);
+	EXPECT_EQ(info.type, Type::Unknown);
+	EXPECT_EQ(info.trap_number, 17u);
+
+	HE::ClassifyLinuxSignal(SIGILL, ILL_ILLOPN, 6, 0x0, 0, info);
+	EXPECT_EQ(info.type, Type::IllegalInstruction);
+	EXPECT_EQ(info.trap_number, 6u);
+}
+
+#if defined(__x86_64__)
+bool CaptureInt41(const Common::HostException::ExceptionInfo& info) {
+	namespace HE = Common::HostException;
+	const bool ok = info.type == HE::ExceptionType::GeneralProtection && info.trap_number == 13u &&
+	                info.error_code == 0x20au &&
+	                info.access_violation_type == HE::AccessViolationType::Unknown;
+	std::_Exit(ok ? 0 : 1);
+}
+
+TEST(HostException, LinuxGuestInt41ReportsGeneralProtectionNotPageFault) {
+	EXPECT_EXIT(
+	    {
+		    namespace HE = Common::HostException;
+		    if (!HE::InitializeThreadSignalStack() || !HE::InstallHandler(CaptureInt41)) {
+			    std::_Exit(2);
+		    }
+		    asm volatile("int $0x41");
+		    std::_Exit(3);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+#endif
+
 volatile sig_atomic_t g_dispatched = 0;
 
 // Refuses the fault if the guest signal it raises was delivered before the handler returned.

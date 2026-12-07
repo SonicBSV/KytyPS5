@@ -87,6 +87,25 @@ struct EmitterState {
 		    input_info.compute->lds_storage) {
 			lds_storage_class = spv::StorageClassStorageBuffer;
 		}
+		if (program.info.uses_lds) {
+			for (const auto* block: program.blocks) {
+				if (block == nullptr || writes_lds) {
+					continue;
+				}
+				for (const auto& inst: *block) {
+					const auto shared = IR::SharedAccessOf(inst.GetOpcode());
+					if (shared == IR::SharedAccess::None || shared == IR::SharedAccess::Read) {
+						continue;
+					}
+					const auto index = inst.Flags<IR::MemoryFlags>().index;
+					if (index < program.memory_info.size() &&
+					    program.memory_info[index].kind == IR::ResourceKind::Lds) {
+						writes_lds = true;
+						break;
+					}
+				}
+			}
+		}
 	}
 
 	Builder                                          builder;
@@ -135,6 +154,7 @@ struct EmitterState {
 	uint32_t                                         shader_data_storage_variable = 0;
 	uint32_t                                         flattened_srt_variable  = 0;
 	spv::StorageClass                                lds_storage_class = spv::StorageClassFunction;
+	bool                                             writes_lds              = false;
 	uint32_t                                         lds_base_dwords         = 0;
 	uint32_t                                         lds_variable            = 0;
 	uint32_t                                         lds_u64_variable        = 0;

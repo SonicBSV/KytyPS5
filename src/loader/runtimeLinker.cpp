@@ -522,6 +522,19 @@ struct GuestStackFrame {
 
 static bool IsReadableRange(uint64_t addr, uint64_t size);
 
+// Signal-safe main-module lookup for the fatal report: reads only POD range fields of the main
+// program, which outlives guest threads. Never takes m_mutex, walks std::string, or allocates.
+static bool MainProgramOffset(uint64_t addr, uint64_t& offset) {
+	const auto* main_program = g_tls_main_program;
+	if (main_program == nullptr || addr < main_program->base_vaddr) {
+		return false;
+	}
+	const auto size = main_program->mapped_size != 0 ? main_program->mapped_size
+	                                                 : main_program->base_size_aligned;
+	offset          = addr - main_program->base_vaddr;
+	return size != 0 && offset < size;
+}
+
 static int WalkGuestStack(uint64_t rbp, uint64_t rsp, void** stack, int capacity) {
 	constexpr uintptr_t STACK_SIZE = 1024u * 1024u;
 	const uintptr_t     code_start = SYSTEM_RESERVED + CODE_BASE_OFFSET;
@@ -729,6 +742,30 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		std::printf("--- Guest fault context ---\n");
 		std::printf("thread: %s\n", thread_name);
+		const char* trap_name = info->trap_number == 14   ? "#PF"
+		                        : info->trap_number == 13 ? "#GP"
+		                        : info->trap_number == 6  ? "#UD"
+		                        : info->trap_number == 17 ? "#AC"
+		                                                  : "";
+		std::printf("fault: trap=%u %s err=0x%" PRIx64 " si_code=%d pc=0x%016" PRIx64,
+		            info->trap_number, trap_name, info->error_code, info->signal_code,
+		            info->exception_address);
+		if (uint64_t offset = 0; MainProgramOffset(info->exception_address, offset)) {
+			std::printf(" eboot+0x%" PRIx64, offset);
+		}
+		std::printf("\n");
+		// Software `int N` raises #GP with IDT=1, TI=0: err = (N << 3) | 2 (int 0x41 -> 0x20a).
+		if (info->trap_number == 13u && (info->error_code & 0x7u) == 0x2u &&
+		    (info->error_code >> 3u) <= 0xffu) {
+			std::printf("guest software interrupt: int 0x%02" PRIx64, info->error_code >> 3u);
+			if (IsReadableRange(info->exception_address, 2)) {
+				const auto* op = reinterpret_cast<const uint8_t*>(info->exception_address);
+				if (op[0] == 0xcd && op[1] == (info->error_code >> 3u)) {
+					std::printf(" (cd %02x confirmed)", op[1]);
+				}
+			}
+			std::printf("\n");
+		}
 		std::printf("rax=%016" PRIx64 " rbx=%016" PRIx64 " rcx=%016" PRIx64 " rdx=%016" PRIx64 "\n"
 		            "rsi=%016" PRIx64 " rdi=%016" PRIx64 " rbp=%016" PRIx64 " rsp=%016" PRIx64 "\n"
 		            "r8 =%016" PRIx64 " r9 =%016" PRIx64 " r10=%016" PRIx64 " r11=%016" PRIx64 "\n"
@@ -736,11 +773,27 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		            info->rax, info->rbx, info->rcx, info->rdx, info->rsi, info->rdi, info->rbp,
 		            info->rsp, info->r8, info->r9, info->r10, info->r11, info->r12, info->r13,
 		            info->r14, info->r15);
-		if (IsReadableRange(info->exception_address - 48, 96)) {
+		if (info->exception_address >= 48 && IsReadableRange(info->exception_address - 48, 96)) {
 			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address - 48);
 			std::printf("code (pc-48 .. pc+48, fault at byte 48):");
 			for (int i = 0; i < 96; i++) {
 				std::printf("%s%02x", (i % 16 == 0) ? "\n " : " ", code[i]);
+			}
+			std::printf("\n");
+		}
+		void*     frames[20];
+		const int depth =
+		    WalkGuestStack(info->rbp, info->rsp, frames, static_cast<int>(std::size(frames)));
+		if (depth > 0) {
+			std::printf("guest rbp stack:");
+			for (int i = 0; i < depth; i++) {
+				const auto addr = reinterpret_cast<uint64_t>(frames[i]);
+				uint64_t   offset = 0;
+				if (MainProgramOffset(addr, offset)) {
+					std::printf("\n [%2d] %016" PRIx64 " eboot+0x%" PRIx64, i, addr, offset);
+				} else {
+					std::printf("\n [%2d] %016" PRIx64, i, addr);
+				}
 			}
 			std::printf("\n");
 		}
@@ -754,10 +807,11 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		std::fflush(stdout);
 	}
-	EXIT("Unhandled host exception: type=%u code=%u pc=0x%016" PRIx64
+	EXIT("Unhandled host exception: type=%u code=%u trap=%u err=0x%" PRIx64 " pc=0x%016" PRIx64
 	     " access=%u address=0x%016" PRIx64 "\n",
-	     static_cast<unsigned>(info->type), info->native_code, info->exception_address,
-	     static_cast<unsigned>(info->access_violation_type), info->access_violation_vaddr);
+	     static_cast<unsigned>(info->type), info->native_code, info->trap_number, info->error_code,
+	     info->exception_address, static_cast<unsigned>(info->access_violation_type),
+	     info->access_violation_vaddr);
 }
 
 static void EncodeId64(uint16_t in_id, std::string* out_id) {

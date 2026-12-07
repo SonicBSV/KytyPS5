@@ -149,12 +149,7 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 #else
 
 // x86-64 page-fault error code: bit 4 = instruction fetch, bit 1 = write, otherwise a read.
-static AccessViolationType DecodeAccess(const ucontext_t* context) {
-#if defined(__APPLE__)
-	const auto error = static_cast<uint64_t>(context->uc_mcontext->__es.__err);
-#else
-	const auto error = static_cast<uint64_t>(context->uc_mcontext.gregs[REG_ERR]);
-#endif
+static AccessViolationType DecodePageFaultAccess(uint64_t error) {
 	if ((error & 0x10u) != 0) {
 		return AccessViolationType::Execute;
 	}
@@ -163,6 +158,29 @@ static AccessViolationType DecodeAccess(const ucontext_t* context) {
 	}
 	return AccessViolationType::Read;
 }
+
+#if !defined(__APPLE__)
+void ClassifyLinuxSignal(int signal_number, int signal_code, uint64_t trap_number,
+                         uint64_t error_code, uint64_t fault_addr, ExceptionInfo& info) {
+	info.type                   = ExceptionType::Unknown;
+	info.access_violation_type  = AccessViolationType::Unknown;
+	info.access_violation_vaddr = 0;
+	info.native_code            = static_cast<uint32_t>(signal_number);
+	info.signal_code            = signal_code;
+	info.trap_number            = static_cast<uint32_t>(trap_number);
+	info.error_code             = error_code;
+
+	if (signal_number == SIGILL) {
+		info.type = ExceptionType::IllegalInstruction;
+	} else if (signal_number == SIGSEGV && trap_number == 14u) {
+		info.type                   = ExceptionType::AccessViolation;
+		info.access_violation_type  = DecodePageFaultAccess(error_code);
+		info.access_violation_vaddr = fault_addr;
+	} else if (signal_number == SIGSEGV && trap_number == 13u) {
+		info.type = ExceptionType::GeneralProtection;
+	}
+}
+#endif
 
 // A resolved fault returns and retries the instruction; an unresolved one restores the default
 // action so the retry terminates the process.
@@ -209,15 +227,25 @@ static void SignalHandler(int signal_number, siginfo_t* signal_info, void* nativ
 	info.r14               = static_cast<uint64_t>(registers[REG_R14]);
 	info.r15               = static_cast<uint64_t>(registers[REG_R15]);
 #endif
-	info.native_code    = static_cast<uint32_t>(signal_number);
 	info.native_context = context;
+#if defined(__APPLE__)
+	info.native_code    = static_cast<uint32_t>(signal_number);
+	info.signal_code    = signal_info->si_code;
+	info.trap_number    = static_cast<uint32_t>(context->uc_mcontext->__es.__trapno);
+	info.error_code     = static_cast<uint64_t>(context->uc_mcontext->__es.__err);
 	if (signal_number == SIGILL) {
 		info.type = ExceptionType::IllegalInstruction;
 	} else {
 		info.type                   = ExceptionType::AccessViolation;
-		info.access_violation_type  = DecodeAccess(context);
+		info.access_violation_type  = DecodePageFaultAccess(info.error_code);
 		info.access_violation_vaddr = reinterpret_cast<uint64_t>(signal_info->si_addr);
 	}
+#else
+	ClassifyLinuxSignal(signal_number, signal_info->si_code,
+	                    static_cast<uint64_t>(registers[REG_TRAPNO]),
+	                    static_cast<uint64_t>(registers[REG_ERR]),
+	                    reinterpret_cast<uint64_t>(signal_info->si_addr), info);
+#endif
 
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {

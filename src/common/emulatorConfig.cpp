@@ -259,6 +259,10 @@ bool RelaxedShaderFloatEnabled() {
 	return g_config->relaxed_shader_float;
 }
 
+bool LdsWaitBarrierEnabled() {
+	return g_config->lds_wait_barrier_enabled;
+}
+
 bool NativeRtEnabled() {
 	return g_config->native_rt;
 }
