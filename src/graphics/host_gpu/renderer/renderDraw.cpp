@@ -1134,9 +1134,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 	}
 
-	const bool  debug_dump = graphics_debug_dump_enabled();
-	const auto* vs_module  = vertex_stages.front().stage.module;
-	const auto* ps_module  = state.ps_active ? state.ps_input_info.stage.module : nullptr;
+	const bool  debug_dump  = graphics_debug_dump_enabled();
+	const bool  stall_trace = gpu_stall_trace_enabled();
+	const auto* vs_module   = vertex_stages.front().stage.module;
+	const auto* ps_module   = state.ps_active ? state.ps_input_info.stage.module : nullptr;
 	if (debug_dump) {
 		auto& scheduler = m_context.GetCommandScheduler();
 		LOGF("GraphicsRenderDrawExec begin: frame=%u tick=%" PRIu64 " known=%" PRIu64
@@ -1293,15 +1294,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
-	if (debug_dump) {
+	if (stall_trace) {
 		auto& scheduler = m_context.GetCommandScheduler();
 		scheduler.RecordDebugOp(fmt::format(
 		    "draw {}{} vs=0x{:016x} ps=0x{:016x} ps_id=0x{:016x} count={} inst={}", draw.Name(),
 		    args_buffer.first != nullptr || emit.indirect.address != 0 ? "(indirect)" : "",
 		    vs_module->info.shader_hash, ps_module != nullptr ? ps_module->info.shader_hash : 0,
 		    ps_module != nullptr ? ps_module->id : 0, draw.index_count, draw.instance_count));
-		LOGF("GraphicsRenderDrawExec emitted: tick=%" PRIu64 " ps_id=0x%016" PRIx64 "\n",
-		     scheduler.CurrentTick(), ps_module != nullptr ? ps_module->id : 0);
+		if (debug_dump) {
+			LOGF("GraphicsRenderDrawExec emitted: tick=%" PRIu64 " ps_id=0x%016" PRIx64 "\n",
+			     scheduler.CurrentTick(), ps_module != nullptr ? ps_module->id : 0);
+		}
 	}
 
 	if (shader_write_stages) {

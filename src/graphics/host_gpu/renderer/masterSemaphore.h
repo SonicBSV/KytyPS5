@@ -28,7 +28,7 @@ public:
 	}
 	[[nodiscard]] vk::Semaphore Handle() const noexcept { return m_semaphore; }
 
-	// Debug-only: called when a timed wait slice expires so the owner can dump the tick's work.
+	// Stall-trace only: called when a timed wait slice expires so the owner can dump the tick.
 	using StallReporter = void (*)(void* user, uint64_t waiting_tick, uint64_t known_tick);
 	void SetStallReporter(void* user, StallReporter reporter) noexcept {
 		m_stall_user.store(user, std::memory_order_relaxed);

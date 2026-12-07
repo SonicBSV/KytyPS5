@@ -28,6 +28,11 @@ inline bool graphics_debug_dump_enabled() {
 	       Config::GetPrintfDirection() != Config::LogDirection::Silent;
 }
 
+// In-memory tick tracking + console stall reports without enabling full packet/IR dumps.
+inline bool gpu_stall_trace_enabled() {
+	return Config::GpuStallTraceEnabled() || graphics_debug_dump_enabled();
+}
+
 inline uint32_t render_target_mask_slot(uint32_t mask, uint32_t slot) {
 	return (mask >> (slot * 4u)) & 0x0fu;
 }

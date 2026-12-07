@@ -44,7 +44,7 @@ public:
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
-	// Attributes emitted draws/dispatches to their submit tick under --graphics-debug-dump.
+	// Attributes emitted draws/dispatches to their tick under --gpu-stall-trace or full dump.
 	void RecordDebugOp(std::string op);
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }

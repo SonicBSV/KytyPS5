@@ -84,7 +84,7 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
     : m_master(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
-	m_debug_trace = graphics_debug_dump_enabled();
+	m_debug_trace = gpu_stall_trace_enabled();
 	if (m_debug_trace) {
 		m_master.SetStallReporter(this, &CommandScheduler::ReportStalledTicksThunk);
 	}
@@ -370,34 +370,38 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 
 	if (m_debug_trace) {
+		const bool     verbose = graphics_debug_dump_enabled();
 		DebugTickTrace trace {};
 		std::string    first_op;
-		{
-			std::lock_guard lock(m_debug_mutex);
-			trace.tick           = tick;
-			trace.total_ops      = m_debug_open_total;
-			trace.ops            = std::move(m_debug_open_ops);
-			trace.last_op        = std::move(m_debug_open_last);
-			if (!trace.ops.empty()) {
-				first_op = trace.ops.front();
+		std::lock_guard lock(m_debug_mutex);
+		trace.tick      = tick;
+		trace.total_ops = m_debug_open_total;
+		trace.ops       = std::move(m_debug_open_ops);
+		trace.last_op   = std::move(m_debug_open_last);
+		if (verbose && !trace.ops.empty()) {
+			first_op = trace.ops.front();
+		}
+		m_debug_open_ops.clear();
+		m_debug_open_total = 0;
+		m_debug_open_last.clear();
+		if (trace.total_ops != 0) {
+			const auto  total = trace.total_ops;
+			std::string last;
+			if (verbose) {
+				last = trace.last_op;
 			}
-			m_debug_open_ops.clear();
-			m_debug_open_total = 0;
-			m_debug_open_last.clear();
-			if (trace.total_ops != 0) {
-				m_debug_ticks.push_back(std::move(trace));
-				while (m_debug_ticks.size() > DebugMaxTicks) {
-					m_debug_ticks.pop_front();
-				}
-				const auto& stored = m_debug_ticks.back();
+			m_debug_ticks.push_back(std::move(trace));
+			while (m_debug_ticks.size() > DebugMaxTicks) {
+				m_debug_ticks.pop_front();
+			}
+			if (verbose) {
 				LOGF("CommandScheduler::Submit: tick=%" PRIu64 " known=%" PRIu64 " ops=%u "
 				     "first=[%s] last=[%s]\n",
-				     tick, m_master.KnownGpuTick(), stored.total_ops, first_op.c_str(),
-				     stored.last_op.c_str());
-			} else {
-				LOGF("CommandScheduler::Submit: tick=%" PRIu64 " known=%" PRIu64 " ops=0\n", tick,
-				     m_master.KnownGpuTick());
+				     tick, m_master.KnownGpuTick(), total, first_op.c_str(), last.c_str());
 			}
+		} else if (verbose) {
+			LOGF("CommandScheduler::Submit: tick=%" PRIu64 " known=%" PRIu64 " ops=0\n", tick,
+			     m_master.KnownGpuTick());
 		}
 	}
 

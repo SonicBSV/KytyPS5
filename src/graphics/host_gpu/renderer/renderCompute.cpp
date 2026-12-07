@@ -366,13 +366,15 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
-		if (graphics_debug_dump_enabled()) {
+		if (gpu_stall_trace_enabled()) {
 			auto& scheduler = m_context.GetCommandScheduler();
 			scheduler.RecordDebugOp(fmt::format("consumed_meta cs=0x{:016x}", program.shader_hash));
-			LOGF("GraphicsRenderDispatchConsumed: shader=0x%016" PRIx64 " hash=0x%016" PRIx64
-			     " tick=%" PRIu64 " completed_tick=%" PRIu64 "\n",
-			     cs_regs.cs_regs.data_addr, program.shader_hash, scheduler.CurrentTick(),
-			     scheduler.GetMasterSemaphore().KnownGpuTick());
+			if (graphics_debug_dump_enabled()) {
+				LOGF("GraphicsRenderDispatchConsumed: shader=0x%016" PRIx64 " hash=0x%016" PRIx64
+				     " tick=%" PRIu64 " completed_tick=%" PRIu64 "\n",
+				     cs_regs.cs_regs.data_addr, program.shader_hash, scheduler.CurrentTick(),
+				     scheduler.GetMasterSemaphore().KnownGpuTick());
+			}
 		}
 		ResetBindings();
 		return;
@@ -499,7 +501,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	if (graphics_debug_dump_enabled()) {
+	if (gpu_stall_trace_enabled()) {
 		m_context.GetCommandScheduler().RecordDebugOp(fmt::format(
 		    "dispatch cs=0x{:016x} groups={}x{}x{} local={}x{}x{}", program.shader_hash,
 		    thread_group_x, thread_group_y, thread_group_z, input_info.threads_num[0],
@@ -576,7 +578,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-	if (debug_dump) {
+	if (gpu_stall_trace_enabled()) {
 		m_context.GetCommandScheduler().RecordDebugOp(fmt::format(
 		    "dispatch_indirect cs=0x{:016x} dirty={} groups={}x{}x{} args_addr=0x{:x}",
 		    program.shader_hash, (!args_backed && args_gpu_dirty) ? 1 : 0, args.x, args.y, args.z,

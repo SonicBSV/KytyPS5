@@ -197,6 +197,10 @@ bool GraphicsDebugDumpEnabled() {
 	return g_config->graphics_debug_dump_enabled;
 }
 
+bool GpuStallTraceEnabled() {
+	return g_config->gpu_stall_trace_enabled;
+}
+
 LogDirection GetPrintfDirection() {
 	return g_config->printf_direction;
 }

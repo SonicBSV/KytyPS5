@@ -61,7 +61,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	vk::Result result;
-	if (!graphics_debug_dump_enabled()) {
+	if (!gpu_stall_trace_enabled()) {
 		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	} else {
 		// Bounded slices surface a stuck tick without changing normal-run waits. Refresh also
