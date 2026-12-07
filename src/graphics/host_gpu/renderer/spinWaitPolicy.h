@@ -24,21 +24,23 @@ struct SpinWaitState {
 };
 
 // Short GPU waits avoid a futex sleep/wake; when the GPU is genuinely busy the budget halves
-// to zero and only one call in kSpinProbeEvery pays a small re-arming probe.
-[[nodiscard]] constexpr uint32_t SpinBudgetForCall(const SpinWaitState& state) noexcept {
-	if (state.budget_ns != 0) {
-		return std::min(state.budget_ns, kSpinMaxNs);
-	}
-	return state.probe_counter % kSpinProbeEvery == 0 ? kSpinProbeNs : 0;
+// to zero and only one call in kSpinProbeEvery pays a small re-arming probe. BeginSpinWait
+// advances the call counter even for zero-budget calls, which do not call FinishSpinWait.
+[[nodiscard]] constexpr uint32_t BeginSpinWait(SpinWaitState& state) noexcept {
+	const uint32_t budget =
+	    state.budget_ns != 0
+	        ? std::min(state.budget_ns, kSpinMaxNs)
+	        : (state.probe_counter % kSpinProbeEvery == 0 ? kSpinProbeNs : 0u);
+	++state.probe_counter;
+	return budget;
 }
 
-constexpr void RecordSpinOutcome(SpinWaitState& state, uint32_t spent_budget_ns,
-                                 bool completed_in_spin) noexcept {
-	const bool collapsed_probe = state.budget_ns == 0;
-	++state.probe_counter;
+constexpr void FinishSpinWait(SpinWaitState& state, uint32_t spent_budget_ns,
+                              bool completed_in_spin) noexcept {
 	if (spent_budget_ns == 0) {
 		return;
 	}
+	const bool collapsed_probe = state.budget_ns == 0;
 	if (completed_in_spin) {
 		state.budget_ns =
 		    std::min(kSpinMaxNs, std::max(spent_budget_ns, kSpinProbeNs) + kSpinStepNs);

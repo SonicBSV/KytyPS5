@@ -1848,8 +1848,10 @@ uint32_t KYTY_SYSV_ABI AgcCbSetShRegisterRangeDirectGetSize(uint32_t num_values)
 	return 4u * num_values + 8u;
 }
 
-// Emits one packet per run of consecutive offsets. A run's values are read after the previous
-// run is allocated; a run that cannot be allocated is skipped.
+// Emits one packet per run of consecutive offsets; a run that cannot be allocated is skipped.
+// GPU-owned pages hold NOACCESS even where only a neighbour is GPU-dirty: snapshot the table
+// through the backing alias once instead of faulting (and downloading the neighbour) per run.
+// AllocateDW never writes the input table, and queued GPU work is not waited on between runs.
 static uint32_t* set_registers_direct(CommandBuffer* buf, const volatile ShaderRegister* regs,
                                       uint32_t num_regs, uint32_t op) {
 	if (num_regs == 0) {
@@ -1859,21 +1861,49 @@ static uint32_t* set_registers_direct(CommandBuffer* buf, const volatile ShaderR
 	EXIT_NOT_IMPLEMENTED(buf == nullptr);
 	EXIT_NOT_IMPLEMENTED(regs == nullptr);
 
-	auto* values = static_cast<uint32_t*>(__builtin_alloca(num_regs * sizeof(uint32_t)));
-	values[0]    = regs[0].value;
+	constexpr uint32_t kInlineRegs      = 128;
+	constexpr uint32_t kMaxSnapshotRegs = 4096;
+
+	std::array<ShaderRegister, kInlineRegs> inline_regs {};
+	std::vector<ShaderRegister>             heap_regs;
+	const ShaderRegister*                   snapshot = nullptr;
+
+	const auto reg_addr  = reinterpret_cast<uint64_t>(regs);
+	const auto reg_bytes = static_cast<uint64_t>(num_regs) * sizeof(ShaderRegister);
+	if (num_regs <= kMaxSnapshotRegs &&
+	    LibKernel::Memory::IsGuestMemoryGpuOwned(reg_addr, reg_bytes)) {
+		auto* dst = inline_regs.data();
+		if (num_regs > kInlineRegs) {
+			heap_regs.resize(num_regs);
+			dst = heap_regs.data();
+		}
+		if (LibKernel::Memory::TryReadGuestMemorySnapshot(reg_addr, dst, reg_bytes)) {
+			snapshot = dst;
+		}
+	}
+	// Braced init keeps the fallback's volatile offset-then-value load order.
+	auto read_reg = [&](uint32_t index) -> ShaderRegister {
+		return snapshot != nullptr
+		           ? snapshot[index]
+		           : ShaderRegister {regs[index].offset, regs[index].value};
+	};
+
+	const auto first  = read_reg(0);
+	auto*      values = static_cast<uint32_t*>(__builtin_alloca(num_regs * sizeof(uint32_t)));
+	values[0]         = first.value;
 
 	uint32_t* first_cmd        = nullptr;
 	uint32_t  run_start_index  = 0;
-	uint32_t  run_start_offset = regs[0].offset;
+	uint32_t  run_start_offset = first.offset;
 	uint32_t  prev_offset      = run_start_offset;
 	uint32_t  i                = 1;
 
 	for (;;) {
 		if (i < num_regs) {
-			const auto offset = regs[i].offset;
-			if (offset == prev_offset + 1u) {
-				values[i]   = regs[i].value;
-				prev_offset = offset;
+			const auto reg = read_reg(i);
+			if (reg.offset == prev_offset + 1u) {
+				values[i]   = reg.value;
+				prev_offset = reg.offset;
 				i++;
 				continue;
 			}
@@ -1897,10 +1927,11 @@ static uint32_t* set_registers_direct(CommandBuffer* buf, const volatile ShaderR
 			return first_cmd;
 		}
 
+		const auto next  = read_reg(i);
 		run_start_index  = i;
-		run_start_offset = regs[i].offset;
-		prev_offset      = run_start_offset;
-		values[i]        = regs[i].value;
+		run_start_offset = next.offset;
+		prev_offset      = next.offset;
+		values[i]        = next.value;
 		i++;
 	}
 }

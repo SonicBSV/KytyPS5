@@ -522,7 +522,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	    },
 	    [&]() noexcept {
 		    const BufferUpload upload {&buffer, copies.size()};
-		    UploadCopies({&upload, 1}, copies, total_size);
+		    UploadCopies({&upload, 1}, copies, total_size, true);
 	    });
 	if (is_texel_buffer && !is_written) {
 		return SynchronizeBufferFromImage(buffer, vaddr, size);
@@ -531,12 +531,32 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 }
 
 void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
-                               std::span<vk::BufferCopy> copies, uint64_t total_size) {
+                               std::span<vk::BufferCopy> copies, uint64_t total_size,
+                               bool trace_obtain) {
 	if (copies.empty()) {
 		return;
 	}
+	using Common::DebugCounters::FaultCounter;
+	const bool trace = trace_obtain && Common::DebugCounters::FaultTraceEnabled();
+	const auto now   = std::chrono::steady_clock::now;
+	auto add_elapsed = [&](FaultCounter counter, std::chrono::steady_clock::time_point begin) {
+		Common::DebugCounters::AddFault(
+		    counter, static_cast<uint64_t>(
+		                 std::chrono::duration_cast<std::chrono::nanoseconds>(now() - begin)
+		                     .count()));
+	};
+	if (trace) {
+		uint64_t raw_bytes = 0;
+		for (const auto& copy: copies) {
+			raw_bytes += copy.size;
+		}
+		Common::DebugCounters::AddFault(FaultCounter::ObtainUploadBatches, 1);
+		Common::DebugCounters::AddFault(FaultCounter::ObtainUploadRegions, copies.size());
+		Common::DebugCounters::AddFault(FaultCounter::ObtainUploadBytes, raw_bytes);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 
+	const auto stage_begin = trace ? now() : std::chrono::steady_clock::time_point {};
 	const auto source = UploadMemory(
 	    m_graphics, m_scheduler, m_staging_buffer, total_size, 4,
 	    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t base_offset) {
@@ -545,7 +565,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 			    for (auto& copy: copies.subspan(first, upload.end - first)) {
 				    const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
 				    if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
-					                                         copy.size)) {
+				                                         copy.size)) {
 					    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 				    }
 				    copy.srcOffset += base_offset;
@@ -553,12 +573,16 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 			    first = upload.end;
 		    }
 	    });
+	if (trace) {
+		add_elapsed(FaultCounter::ObtainStageNs, stage_begin);
+	}
+	const auto cmd_begin = trace ? now() : std::chrono::steady_clock::time_point {};
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
 	const auto              native = command.Handle();
 	const vk::MemoryBarrier before {
 	    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
-		                 vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
+	                     vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
 	    .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
@@ -575,12 +599,20 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
+	if (trace) {
+		add_elapsed(FaultCounter::ObtainCmdNs, cmd_begin);
+	}
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
                                                        BufferId id, BufferWriteBindTag trace) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
+	using Common::DebugCounters::FaultCounter;
+	const bool trace_enabled = Common::DebugCounters::FaultTraceEnabled();
+	if (trace_enabled) {
+		Common::DebugCounters::AddFault(FaultCounter::ObtainCalls, 1);
+	}
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
@@ -593,10 +625,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (copy.vaddr == vaddr && copy.size == size && copy.window == m_draw_window &&
 		    copy.tick == tick &&
 		    m_stream_buffer.Position() - copy.position <= m_stream_buffer.Size() / 8) {
+			if (trace_enabled) {
+				Common::DebugCounters::AddFault(FaultCounter::ObtainStreamHits, 1);
+			}
 			return {&m_stream_buffer, copy.offset};
 		}
 		const auto alignment = std::max<uint64_t>(
 		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+		Common::DebugCounters::ScopedFaultTimer stream_timer(
+		    trace_enabled ? FaultCounter::ObtainStreamNs : FaultCounter::Count);
 		auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
 		if (mapped != nullptr) {
 			if (!LibKernel::Memory::CopySparseMemory(vaddr, mapped, size)) {
@@ -604,6 +641,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			}
 			m_stream_buffer.Commit();
 			copy = {vaddr, size, m_draw_window, tick, offset, m_stream_buffer.Position()};
+			if (trace_enabled) {
+				Common::DebugCounters::AddFault(FaultCounter::ObtainStreamUploads, 1);
+			}
 			return {&m_stream_buffer, offset};
 		}
 	}
@@ -613,9 +653,16 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
-	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+	{
+		Common::DebugCounters::ScopedFaultTimer sync_timer(
+		    trace_enabled ? FaultCounter::ObtainSyncNs : FaultCounter::Count);
+		(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+	}
 	if (is_written) {
-		if (Common::DebugCounters::FaultTraceEnabled()) {
+		Common::DebugCounters::ScopedFaultTimer mark_timer(
+		    trace_enabled ? FaultCounter::ObtainWriteMarkNs : FaultCounter::Count);
+		if (trace_enabled) {
+			Common::DebugCounters::AddFault(FaultCounter::ObtainWriteMarks, 1);
 			m_write_bind_traces[m_write_bind_cursor++ % WRITE_BIND_TRACE_COUNT] = {
 			    vaddr, size, m_scheduler.CurrentTick(), trace.tag, trace.kind};
 		}

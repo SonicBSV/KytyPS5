@@ -138,6 +138,18 @@ enum class FaultCounter {
 	SemaSpinMisses,
 	SemaSpinBudgetSumNs,
 	SemaSpinHitNs,
+	ObtainCalls,         // BufferCache::ObtainBuffer calls from NativeStorageBuffer and others
+	ObtainSyncNs,        // SynchronizeBuffer (tracker walk + UploadCopies when dirty)
+	ObtainWriteMarks,    // is_written binds
+	ObtainWriteMarkNs,   // m_gpu_modified_ranges.Add + color-metadata invalidation on writes
+	ObtainStreamHits,    // Small read-only binds served by an existing stream copy this tick
+	ObtainStreamUploads, // Small read-only binds copied into the stream buffer
+	ObtainStreamNs,      // Stream Map + CopySparseMemory + Commit on those uploads
+	ObtainUploadBatches, // Non-empty UploadCopies batches issued by SynchronizeBuffer
+	ObtainUploadRegions, // vk::BufferCopy regions across those batches
+	ObtainUploadBytes,   // Unaligned source bytes across those regions
+	ObtainStageNs,       // Staging Map + CopySparseMemory + Commit (or temporary upload buffer)
+	ObtainCmdNs,         // EndRendering + two pipeline barriers + vkCmdCopyBuffer per batch
 	Count
 };
 
@@ -470,8 +482,9 @@ public:
 	explicit ScopedFaultTimer(FaultCounter duration,
 	                          FaultCounter mirror = FaultCounter::Count) noexcept
 	    : m_duration(duration), m_mirror(mirror),
-	      m_start(FaultTraceEnabled() ? std::chrono::steady_clock::now()
-	                                  : std::chrono::steady_clock::time_point {}) {}
+	      m_start(duration != FaultCounter::Count && FaultTraceEnabled()
+	                  ? std::chrono::steady_clock::now()
+	                  : std::chrono::steady_clock::time_point {}) {}
 	~ScopedFaultTimer() noexcept {
 		if (m_start == std::chrono::steady_clock::time_point {}) {
 			return;

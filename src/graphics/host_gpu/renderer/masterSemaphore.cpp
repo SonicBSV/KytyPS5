@@ -56,7 +56,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	// Refresh() only reads the counter and takes no locks. A short adaptive spin catches slices
 	// that complete just after Submit() without paying a blocking semaphore wake-up; genuinely
 	// long GPU waits collapse the budget toward zero (with a rare re-arming probe).
-	if (const uint32_t spin_ns = SpinBudgetForCall(m_spin); spin_ns != 0) {
+	if (const uint32_t spin_ns = BeginSpinWait(m_spin); spin_ns != 0) {
 		using Common::DebugCounters::FaultCounter;
 		const bool trace    = Common::DebugCounters::FaultTraceEnabled();
 		const auto begin    = std::chrono::steady_clock::now();
@@ -73,7 +73,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 			}
 			SpinCpuRelax();
 		}
-		RecordSpinOutcome(m_spin, spin_ns, hit);
+		FinishSpinWait(m_spin, spin_ns, hit);
 		if (trace) {
 			Common::DebugCounters::AddFault(hit ? FaultCounter::SemaSpinHits
 			                                    : FaultCounter::SemaSpinMisses);

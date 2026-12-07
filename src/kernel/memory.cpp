@@ -831,6 +831,49 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	}
 }
 
+bool IsGuestMemoryGpuOwned(uint64_t vaddr, uint64_t size) {
+	return size != 0 && g_gpu_resources != nullptr && IsGpuAddressRange(vaddr, size) &&
+	       GetGpuResources().GetBufferCache().IsRegionGpuModified(vaddr, size);
+}
+
+bool TryReadGuestMemorySnapshot(uint64_t vaddr, void* data, uint64_t size) {
+	if (size == 0) {
+		return true;
+	}
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		return TryReadBacking(vaddr, data, size);
+	}
+	using Common::DebugCounters::ReadOrigin;
+	auto& renderer = GetGpuResources();
+	if (Graphics::GuestGpu::IsGpuThread()) {
+		Common::DebugCounters::ScopedReadOrigin origin(ReadOrigin::Other);
+		if (renderer.GetTextureCache().WriteBackTick(vaddr, size) != 0) {
+			return false;
+		}
+		return TryReadBufferBacking(vaddr, data, size);
+	}
+	if (!renderer.GetBufferCache().IsRegionGpuModified(vaddr, size)) {
+		return TryReadBacking(vaddr, data, size);
+	}
+	bool ok = false;
+	renderer.GetGpu().SendCommandSync([vaddr, data, size, &renderer, &ok] {
+		Common::DebugCounters::ScopedReadOrigin origin(ReadOrigin::Other);
+		auto& buffers = renderer.GetBufferCache();
+		if (renderer.GetTextureCache().WriteBackTick(vaddr, size) != 0) {
+			return;
+		}
+		if (buffers.IsRegionGpuModified(vaddr, size) &&
+		    buffers.HasGpuDirtyBytes(vaddr, size)) {
+			buffers.ReadExactMemory(vaddr, size);
+			buffers.RecordWriteBindTraces(vaddr);
+		}
+		// False sharing beside GPU-dirty bytes needs no download or protection change: the
+		// MAP_SHARED backing alias already holds these CPU-owned bytes.
+		ok = TryReadBacking(vaddr, data, size);
+	});
+	return ok;
+}
+
 uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes) {
 	// Backed pages lie in committed ranges, so a fully backed buffer needs no range walk. Up to
 	// 16 MiB (1024 pages) the page walk costs about as much as the locked range walk.

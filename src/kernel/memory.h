@@ -141,6 +141,12 @@ bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t
 // The GPU thread reads through the backing on GPU-dirty pages when no image write-back is pending.
 // A buffer readback is needed only for GPU-written bytes in the requested range.
 void                   ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size);
+// Lock-free page-granular ownership hint; false means every page in the range is CPU-owned.
+[[nodiscard]] bool     IsGuestMemoryGpuOwned(uint64_t vaddr, uint64_t size);
+// Snapshot for tables built on caller threads: reads the shared backing alias directly when only
+// neighbouring bytes on a GPU-owned page are dirty, leaving protection and write watch untouched.
+// Real overlap downloads exact GPU-dirty bytes first. False asks for ordinary mapped access.
+bool                   TryReadGuestMemorySnapshot(uint64_t vaddr, void* data, uint64_t size);
 bool                   TryReadSparseBacking(uint64_t vaddr, void* data, uint64_t size);
 bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t size);
 // Stops at the first hole, or with span_holes at the end of the last committed range.

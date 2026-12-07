@@ -122,7 +122,8 @@ void report_fault_trace_if_due() {
 	    "next={:.1f} done={} lag={}) publish={:.1f}ms sp={}/{}({:.1f}us) | "
 	    "qsub={}(skip={} empty={} dl/cp/fl/wb/fin/sw/ot={}/{}/{}/{}/{}/{}/{}) "
 	    "cpu mat/fb/rb/ri/cm={:.1f}/{:.1f}/{:.1f}/{:.1f}/{:.1f}ms "
-	    "rb=(ob={:.1f} ti={:.1f}/{} up={:.1f}) | tex={:.1f}ms heap={:.1f}ms "
+	    "rb=(ob={:.1f}/{} sy={:.1f} ub={}/{}({:.2f}MiB) st={:.1f} vc={:.1f} "
+	    "wm={:.1f}/{} sc={}/{}({:.1f}) ti={:.1f}/{} up={:.1f}) | tex={:.1f}ms heap={:.1f}ms "
 	    "mprotect={}({:.1f}ms) rewatch={}({:.2f}MiB) hold={}/{}/{} | "
 	    "orig f/s/v/i/d/c/n/w/h/t/u/k/x/o="
 	    "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}\n",
@@ -156,7 +157,14 @@ void report_fault_trace_if_due() {
 	    get(FaultCounter::SubmitOther), ms(FaultCounter::MaterializeNs),
 	    ms(FaultCounter::FindBuffersNs), ms(FaultCounter::RebindBuffersNs),
 	    ms(FaultCounter::RebindImagesNs), ms(FaultCounter::CommitBindingsNs),
-	    ms(FaultCounter::RebindObtainNs), ms(FaultCounter::RebindTexInvNs),
+	    ms(FaultCounter::RebindObtainNs), get(FaultCounter::ObtainCalls),
+	    ms(FaultCounter::ObtainSyncNs), get(FaultCounter::ObtainUploadBatches),
+	    get(FaultCounter::ObtainUploadRegions),
+	    static_cast<double>(get(FaultCounter::ObtainUploadBytes)) / kMiB,
+	    ms(FaultCounter::ObtainStageNs), ms(FaultCounter::ObtainCmdNs),
+	    ms(FaultCounter::ObtainWriteMarkNs), get(FaultCounter::ObtainWriteMarks),
+	    get(FaultCounter::ObtainStreamHits), get(FaultCounter::ObtainStreamUploads),
+	    ms(FaultCounter::ObtainStreamNs), ms(FaultCounter::RebindTexInvNs),
 	    get(FaultCounter::RebindTexInvCalls), ms(FaultCounter::RebindUploadNs),
 	    ms(FaultCounter::TexInvalidateNs), ms(FaultCounter::HeapInvalidateNs),
 	    get(FaultCounter::PageProtectCalls), ms(FaultCounter::PageProtectNs),
