@@ -399,13 +399,17 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 		       std::find(branch_targets.begin() + from_word, branch_targets.end(), true) !=
 		           branch_targets.end();
 	};
+	const auto cold_tail_ended = [&] {
+		if (!seen_endpgm || program.instructions.empty()) {
+			return false;
+		}
+		const auto op = program.instructions.back().opcode;
+		return op == Opcode::S_BRANCH || op == Opcode::S_SETPC_B64 || op == Opcode::S_SWAPPC_B64;
+	};
 	for (uint32_t word_index = 0; word_index < code.size();) {
 		// A cold region past an earlier S_ENDPGM can end with a branch back into the
 		// main body followed only by zero alignment padding instead of another S_ENDPGM.
-		if (seen_endpgm && !program.instructions.empty() &&
-		    (program.instructions.back().opcode == Opcode::S_BRANCH ||
-		     program.instructions.back().opcode == Opcode::S_SETPC_B64 ||
-		     program.instructions.back().opcode == Opcode::S_SWAPPC_B64) &&
+		if (cold_tail_ended() &&
 		    std::ranges::all_of(code.subspan(word_index),
 		                        [](uint32_t word) { return word == 0u; })) {
 			return;
@@ -434,6 +438,12 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 				return;
 			}
 		}
+	}
+
+	// PPSA23566 CS_5c884bb0b44f6f71: a cold back branch can end exactly at code.size()
+	// with no alignment padding left to visit.
+	if (cold_tail_ended()) {
+		return;
 	}
 
 	EXIT("shader decode reached the code boundary before S_ENDPGM");

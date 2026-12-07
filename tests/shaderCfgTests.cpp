@@ -2217,6 +2217,28 @@ void TestDirectBranchPastDisabledDebugHelper() {
         "post-ENDPGM cold block lost the main-path buffer store");
   CheckSpirvBinaryValidates(result.spirv);
   CheckSpirvPhiParents(result.spirv);
+
+  // PPSA23566 CS_5c884bb0b44f6f71 ends immediately after the cold s_branch, without padding.
+  const auto unpadded = std::span<const uint32_t>{shader}.first(11u);
+  Decoder::Program unpadded_decoded;
+  Decoder::DecodeProgram(unpadded, unpadded_decoded);
+  Check(unpadded_decoded.instructions.size() == 10u &&
+            unpadded_decoded.instructions.back().pc == 0x28u &&
+            unpadded_decoded.instructions.back().opcode == Decoder::Opcode::S_BRANCH &&
+            unpadded_decoded.instructions.back().branch_target == 0x0cu,
+        "cold back branch at the exact code boundary was not accepted");
+  auto unpadded_graph = CFG::BuildGraph(unpadded_decoded);
+  Check(unpadded_graph.blocks.size() == 4u &&
+            unpadded_graph.FindBlockByPc(0x18u) == nullptr &&
+            unpadded_graph.FindBlockByPc(0x20u) != nullptr,
+        "exact-boundary cold tail changed the CFG");
+  auto unpadded_result = RecompileForTest(unpadded, options);
+  Check(unpadded_result.decoded_dump.find(" 0x00000020") != std::string::npos &&
+            unpadded_result.decoded_dump.find("unsupported") == std::string::npos &&
+            unpadded_result.ir_dump.find("StoreBufferU32") != std::string::npos,
+        "exact-boundary cold tail lost the main-path buffer store");
+  CheckSpirvBinaryValidates(unpadded_result.spirv);
+  CheckSpirvPhiParents(unpadded_result.spirv);
 }
 
 void TestOrderedPsDoneEndsProgram() {
