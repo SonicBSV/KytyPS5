@@ -890,6 +890,8 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* 
 }
 
 uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+	Common::DebugCounters::ScopedSubmitOrigin origin(
+	    Common::DebugCounters::SubmitOrigin::Swapchain);
 	SubmitInfo submit;
 	submit.AddWait(m_image_acquired[m_frame_index], 1, vk::PipelineStageFlagBits::eTransfer);
 	submit.AddSignal(m_render_complete[m_image_index]);
@@ -981,6 +983,8 @@ Presenter::Frame& Presenter::PrepareBlankFrame(uint32_t width, uint32_t height, 
 		Common::LockGuard lock(m_impl->present_mutex);
 		auto& command = m_impl->present_scheduler.BeginCommand();
 		frame->Clear(command, clear);
+		Common::DebugCounters::ScopedSubmitOrigin origin(
+		    Common::DebugCounters::SubmitOrigin::Swapchain);
 		frame->present_tick = m_impl->present_scheduler.Submit();
 	}
 	return *frame;

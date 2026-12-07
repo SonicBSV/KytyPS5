@@ -101,12 +101,18 @@ public:
 	void BeginRendering(const RenderState& state) const;
 	void EndRendering() const;
 
-	[[nodiscard]] vk::CommandBuffer Handle() const noexcept { return m_buffer; }
-	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
-	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
-	[[nodiscard]] HW::Context&      GetRegisters() const noexcept { return *m_registers; }
-	[[nodiscard]] HW::UserConfig&   GetUserConfig() const noexcept { return *m_user_config; }
-	[[nodiscard]] HW::Shader&       GetShaders() const noexcept { return *m_shaders; }
+	// Native commands are recorded through this handle; Begin resets the flag after
+	// vkBeginCommandBuffer and End leaves it for CommandScheduler::Submit.
+	[[nodiscard]] vk::CommandBuffer Handle() const noexcept {
+		m_recorded = true;
+		return m_buffer;
+	}
+	[[nodiscard]] bool            HasRecordedWork() const noexcept { return m_recorded; }
+	[[nodiscard]] GraphicContext& GetGraphics() const noexcept { return m_graphics; }
+	[[nodiscard]] RenderContext&  GetContext() const noexcept { return m_context; }
+	[[nodiscard]] HW::Context&    GetRegisters() const noexcept { return *m_registers; }
+	[[nodiscard]] HW::UserConfig& GetUserConfig() const noexcept { return *m_user_config; }
+	[[nodiscard]] HW::Shader&     GetShaders() const noexcept { return *m_shaders; }
 
 private:
 	explicit CommandBuffer(CommandScheduler& scheduler);
@@ -124,6 +130,7 @@ private:
 	vk::CommandBuffer   m_buffer = nullptr;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
+	mutable bool        m_recorded    = false;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;

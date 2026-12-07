@@ -21,21 +21,20 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
 
 void CommandBuffer::Begin() {
 	EXIT_IF(m_rendering || IsInvalid());
-	auto buffer = Handle();
+	m_recorded = false;
 
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 
-	auto result = buffer.begin(&begin_info);
+	auto result = m_buffer.begin(&begin_info);
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 
 void CommandBuffer::End() const {
 	EndRendering();
-	auto buffer = Handle();
 
-	auto result = buffer.end();
+	auto result = m_buffer.end();
 
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }

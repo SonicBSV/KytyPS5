@@ -48,8 +48,10 @@ void report_fault_trace_if_due() {
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "FaultTrace 5s: rd={} wr={} wb={}({:.1f}ms) | fast_wr={} sync={}(caller {:.1f}ms) "
 	    "gpurd={} unreg={} cp_clean={} find={:.1f}ms | dl={} empty={} {:.2f}MiB blocked={} "
-	    "wfl={} wait={:.1f}ms(sub={:.1f} sem={:.1f} next={:.1f} done={} lag={}) "
-	    "publish={:.1f}ms qsub={} | tex={:.1f}ms heap={:.1f}ms "
+	    "wfl={} wait={:.1f}ms(sub={:.1f} sem={:.1f}[f{:.1f} d{:.1f} w{:.1f} o{:.1f}] "
+	    "next={:.1f} done={} lag={}) publish={:.1f}ms | "
+	    "qsub={}(skip={} empty={} dl/cp/fl/wb/fin/sw/ot={}/{}/{}/{}/{}/{}/{}) "
+	    "cpu mat/fb/rb/ri/cm={:.1f}/{:.1f}/{:.1f}/{:.1f}/{:.1f}ms | tex={:.1f}ms heap={:.1f}ms "
 	    "mprotect={}({:.1f}ms) rewatch={}({:.2f}MiB) hold={}/{}/{} | "
 	    "orig f/s/v/i/d/c/n/w/h/t/u/k/x/o="
 	    "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}\n",
@@ -63,9 +65,18 @@ void report_fault_trace_if_due() {
 	    static_cast<double>(get(FaultCounter::DownloadBytes)) / kMiB,
 	    get(FaultCounter::DownloadBlocked), get(FaultCounter::DownloadWriteFlush),
 	    ms(FaultCounter::DownloadWaitNs), ms(FaultCounter::DownloadSubmitNs),
-	    ms(FaultCounter::DownloadSemaNs), ms(FaultCounter::DownloadNextNs),
+	    ms(FaultCounter::DownloadSemaNs), ms(FaultCounter::DownloadSemaFaultNs),
+	    ms(FaultCounter::DownloadSemaDispatchNs), ms(FaultCounter::DownloadSemaWalkerNs),
+	    ms(FaultCounter::DownloadSemaOtherNs), ms(FaultCounter::DownloadNextNs),
 	    get(FaultCounter::DownloadAlreadyFree), get(FaultCounter::DownloadTickLag),
 	    ms(FaultCounter::DownloadPublishNs), get(FaultCounter::SchedulerSubmits),
+	    get(FaultCounter::SchedulerFlushSkipped), get(FaultCounter::SchedulerEmptySubmits),
+	    get(FaultCounter::SubmitDownload), get(FaultCounter::SubmitGuestSlice),
+	    get(FaultCounter::SubmitFlip), get(FaultCounter::SubmitWriteBack),
+	    get(FaultCounter::SubmitFinish), get(FaultCounter::SubmitSwapchain),
+	    get(FaultCounter::SubmitOther), ms(FaultCounter::MaterializeNs),
+	    ms(FaultCounter::FindBuffersNs), ms(FaultCounter::RebindBuffersNs),
+	    ms(FaultCounter::RebindImagesNs), ms(FaultCounter::CommitBindingsNs),
 	    ms(FaultCounter::TexInvalidateNs), ms(FaultCounter::HeapInvalidateNs),
 	    get(FaultCounter::PageProtectCalls), ms(FaultCounter::PageProtectNs),
 	    get(FaultCounter::UploadRewatchRanges),

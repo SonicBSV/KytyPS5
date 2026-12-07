@@ -94,6 +94,7 @@ private:
 	};
 
 	void BeginNext();
+	[[nodiscard]] bool CanSkipFlush(const SubmitInfo& submit);
 	void PriorityOperationsThread(std::stop_token stop);
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
 	void RunOperation(Common::UniqueFunction<void>&& operation);

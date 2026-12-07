@@ -103,12 +103,30 @@ enum class FaultCounter {
 	WriteHoldEntered,
 	WriteHoldKept,
 	WriteHoldExpired,
-	DownloadSubmitNs,   // Queue lock + vkQueueSubmit inside a synchronous download
-	DownloadSemaNs,     // MasterSemaphore::Wait after that submit
-	DownloadNextNs,     // BeginNext + WaitPriorityOperations after that wait
+	DownloadSubmitNs,    // Queue lock + vkQueueSubmit inside a synchronous download
+	DownloadSemaNs,      // MasterSemaphore::Wait after that submit
+	DownloadNextNs,      // BeginNext + WaitPriorityOperations after that wait
 	DownloadAlreadyFree, // Timeline already reached tick right after the submit
-	DownloadTickLag,    // Sum of tick - KnownGpuTick for downloads still behind
-	SchedulerSubmits,   // All CommandScheduler::Submit calls while fault tracing
+	DownloadTickLag,     // Sum of tick - KnownGpuTick for downloads still behind
+	SchedulerSubmits,    // All CommandScheduler::Submit calls while fault tracing
+	DownloadSemaFaultNs, // DownloadSemaNs split by read origin: Fault
+	DownloadSemaDispatchNs,
+	DownloadSemaWalkerNs,
+	DownloadSemaOtherNs,
+	SchedulerFlushSkipped, // Empty Flush() kept its open command buffer
+	SchedulerEmptySubmits, // Submit() still sent a buffer with no recorded commands
+	SubmitDownload,
+	SubmitGuestSlice,
+	SubmitFlip,
+	SubmitWriteBack,
+	SubmitFinish,
+	SubmitSwapchain,
+	SubmitOther,
+	MaterializeNs,
+	FindBuffersNs,
+	RebindBuffersNs,
+	RebindImagesNs,
+	CommitBindingsNs,
 	Count
 };
 
@@ -129,13 +147,24 @@ enum class ReadOrigin : uint8_t {
 	Other,
 };
 
+enum class SubmitOrigin : uint8_t {
+	Download,
+	GuestSlice,
+	Flip,
+	WriteBack,
+	Finish,
+	Swapchain,
+	Other,
+};
+
 namespace Detail {
 inline std::atomic<bool>     g_enabled {false};
 inline std::atomic<uint64_t> g_counters[static_cast<int>(Counter::Count)] {};
 inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
 inline std::atomic<bool>       g_fault_enabled {false};
 inline std::atomic<uint64_t>   g_fault_counters[static_cast<int>(FaultCounter::Count)] {};
-inline thread_local ReadOrigin t_read_origin = ReadOrigin::Other;
+inline thread_local ReadOrigin   t_read_origin   = ReadOrigin::Other;
+inline thread_local SubmitOrigin t_submit_origin = SubmitOrigin::Other;
 struct DirtyWriterInfo {
 	uint64_t vaddr = 0;
 	uint64_t size  = 0;
@@ -186,6 +215,50 @@ public:
 private:
 	ReadOrigin m_previous;
 };
+
+[[nodiscard]] inline ReadOrigin CurrentReadOrigin() noexcept {
+	return Detail::t_read_origin;
+}
+
+class ScopedSubmitOrigin final {
+public:
+	explicit ScopedSubmitOrigin(SubmitOrigin origin) noexcept
+	    : m_previous(Detail::t_submit_origin) {
+		Detail::t_submit_origin = origin;
+	}
+	~ScopedSubmitOrigin() noexcept { Detail::t_submit_origin = m_previous; }
+	ScopedSubmitOrigin(const ScopedSubmitOrigin&)            = delete;
+	ScopedSubmitOrigin& operator=(const ScopedSubmitOrigin&) = delete;
+
+private:
+	SubmitOrigin m_previous;
+};
+
+[[nodiscard]] inline FaultCounter DownloadSemaOriginCounter(ReadOrigin origin) noexcept {
+	switch (origin) {
+		case ReadOrigin::Fault: return FaultCounter::DownloadSemaFaultNs;
+		case ReadOrigin::IndirectDispatch: return FaultCounter::DownloadSemaDispatchNs;
+		case ReadOrigin::SrtWalker: return FaultCounter::DownloadSemaWalkerNs;
+		default: return FaultCounter::DownloadSemaOtherNs;
+	}
+}
+
+inline void AddOriginSubmit() noexcept {
+	if (!FaultTraceEnabled()) {
+		return;
+	}
+	FaultCounter counter = FaultCounter::SubmitOther;
+	switch (Detail::t_submit_origin) {
+		case SubmitOrigin::Download: counter = FaultCounter::SubmitDownload; break;
+		case SubmitOrigin::GuestSlice: counter = FaultCounter::SubmitGuestSlice; break;
+		case SubmitOrigin::Flip: counter = FaultCounter::SubmitFlip; break;
+		case SubmitOrigin::WriteBack: counter = FaultCounter::SubmitWriteBack; break;
+		case SubmitOrigin::Finish: counter = FaultCounter::SubmitFinish; break;
+		case SubmitOrigin::Swapchain: counter = FaultCounter::SubmitSwapchain; break;
+		case SubmitOrigin::Other: break;
+	}
+	AddFault(counter);
+}
 
 inline void AddOriginDownload() noexcept {
 	if (!FaultTraceEnabled()) {
@@ -284,24 +357,30 @@ inline bool TakeFaultSnapshot(uint64_t* out) noexcept {
 
 class ScopedFaultTimer final {
 public:
-	explicit ScopedFaultTimer(FaultCounter duration) noexcept
-	    : m_duration(duration),
+	explicit ScopedFaultTimer(FaultCounter duration,
+	                          FaultCounter mirror = FaultCounter::Count) noexcept
+	    : m_duration(duration), m_mirror(mirror),
 	      m_start(FaultTraceEnabled() ? std::chrono::steady_clock::now()
 	                                  : std::chrono::steady_clock::time_point {}) {}
 	~ScopedFaultTimer() noexcept {
 		if (m_start == std::chrono::steady_clock::time_point {}) {
 			return;
 		}
-		AddFault(m_duration, static_cast<uint64_t>(
-		                         std::chrono::duration_cast<std::chrono::nanoseconds>(
-		                             std::chrono::steady_clock::now() - m_start)
-		                             .count()));
+		const auto ns = static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(
+		        std::chrono::steady_clock::now() - m_start)
+		        .count());
+		AddFault(m_duration, ns);
+		if (m_mirror != FaultCounter::Count) {
+			AddFault(m_mirror, ns);
+		}
 	}
 	ScopedFaultTimer(const ScopedFaultTimer&)            = delete;
 	ScopedFaultTimer& operator=(const ScopedFaultTimer&) = delete;
 
 private:
 	FaultCounter                          m_duration;
+	FaultCounter                          m_mirror;
 	std::chrono::steady_clock::time_point m_start;
 };
 

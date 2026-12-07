@@ -14,6 +14,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <span>
 #include <string>
 #include <unordered_set>
 
@@ -1594,7 +1595,38 @@ std::string DescribeActiveSrtPlan() {
 		}
 		fmt::format_to(std::back_inserter(out), "}}");
 	}
-	fmt::format_to(std::back_inserter(out), "]\n");
+	out += "] cfg=[";
+	const auto ids = [&](std::string& dst, char prefix, std::span<const uint32_t> list) {
+		for (uint32_t k = 0; k < list.size() && k < 6u; ++k) {
+			fmt::format_to(std::back_inserter(dst), "{}{}", prefix, list[k]);
+		}
+		if (list.size() > 6u) fmt::format_to(std::back_inserter(dst), "{}+{}", prefix, list.size() - 6u);
+	};
+	const auto& blocks = plan->control_flow;
+	for (uint32_t b = 0; b < blocks.size() && b < 32u; ++b) {
+		const auto& block = blocks[b];
+		if (b != 0) out += " ";
+		fmt::format_to(std::back_inserter(out), "{{{}", b);
+		for (uint32_t k = 0; k < block.successors.size() && k < 2u; ++k) {
+			fmt::format_to(std::back_inserter(out), "{}{}", k == 0 ? ">" : "/", block.successors[k]);
+		}
+		if (!block.condition.IsEmpty()) out += "?";
+		if (!block.sources.empty()) {
+			out += ":";
+			ids(out, 's', block.sources);
+		}
+		if (!block.images.empty()) {
+			out += ":";
+			ids(out, 'i', block.images);
+		}
+		if (!block.srt_reads.empty()) {
+			out += ":";
+			ids(out, 'r', block.srt_reads);
+		}
+		out += "}";
+	}
+	if (blocks.size() > 32u) fmt::format_to(std::back_inserter(out), " +{}", blocks.size() - 32u);
+	out += "]\n";
 	return out;
 }
 
@@ -1688,6 +1720,16 @@ std::string DescribeActiveSrtRead(uint64_t rip) {
 		if (!fill.values[i].IsEmpty() && uses(fill.values[i], 0)) {
 			mark(fmt::format("ufill.val{}", i));
 		}
+	}
+	for (uint32_t b = 0; b < plan->control_flow.size(); ++b) {
+		const auto& block = plan->control_flow[b];
+		if (block.condition.IsEmpty() || !uses(block.condition, 0)) continue;
+		std::string label = fmt::format("cfg{}", b);
+		for (uint32_t k = 0; k < block.successors.size() && k < 2u; ++k) {
+			fmt::format_to(std::back_inserter(label), "{}{}", k == 0 ? ">" : "/",
+			               block.successors[k]);
+		}
+		mark(label);
 	}
 	if (!any) out += "?";
 	out += "]";

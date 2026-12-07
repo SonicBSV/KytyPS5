@@ -224,6 +224,8 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
+	Common::DebugCounters::ScopedSubmitOrigin origin(
+	    Common::DebugCounters::SubmitOrigin::GuestSlice);
 	GetScheduler().Flush();
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
 	m_renderer.GetOcclusionQueries().Publish();
@@ -1042,6 +1044,8 @@ void CommandProcessor::WriteBackImages() {
 	// GPU-written images are copied back without holding any signal: a held signal exposes the host
 	// GPU's speed. Guest accesses to them wait for the copies.
 	if (m_renderer.GetTextureCache().WriteBackImages()) {
+		Common::DebugCounters::ScopedSubmitOrigin origin(
+		    Common::DebugCounters::SubmitOrigin::WriteBack);
 		GetScheduler().Flush();
 	}
 }
@@ -1134,6 +1138,8 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
 	GetScheduler().DeferPriorityOperation(
 	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
+	Common::DebugCounters::ScopedSubmitOrigin origin(
+	    Common::DebugCounters::SubmitOrigin::Flip);
 	GetScheduler().Flush();
 }
 
@@ -1142,6 +1148,8 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
+	Common::DebugCounters::ScopedSubmitOrigin origin(
+	    Common::DebugCounters::SubmitOrigin::Flip);
 	GetScheduler().Flush();
 }
 

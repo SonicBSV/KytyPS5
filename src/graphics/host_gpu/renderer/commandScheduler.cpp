@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/submitPolicy.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -154,11 +155,39 @@ void CommandScheduler::Flush() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	EXIT_IF(m_command.IsInvalid());
+	if (CanSkipFlush(submit)) {
+		Common::DebugCounters::AddFault(
+		    Common::DebugCounters::FaultCounter::SchedulerFlushSkipped);
+		// A skipped draw can cache dynamic state without recording into the open buffer.
+		m_dynamic_state.Invalidate();
+		return;
+	}
 	Submit(submit);
 	BeginNext();
 }
 
+bool CommandScheduler::CanSkipFlush(const SubmitInfo& submit) {
+	if (m_command.HasRecordedWork() || submit.num_wait_semaphores != 0 ||
+	    submit.num_signal_semaphores != 0) {
+		return false;
+	}
+	const auto      tick = CurrentTick();
+	std::lock_guard lock(m_operation_mutex);
+	const bool      pending_at =
+	    !m_pending_operations.empty() && m_pending_operations.front().tick <= tick;
+	const bool priority_at =
+	    m_priority_active_tick != 0 ||
+	    (!m_priority_operations.empty() && m_priority_operations.front().tick <= tick);
+	return CanSkipEmptyFlush({
+	    .pending_at_current_tick            = pending_at,
+	    .priority_at_or_before_current_tick = priority_at,
+	});
+}
+
 void CommandScheduler::Finish() {
+	Common::DebugCounters::ScopedSubmitOrigin origin(
+	    Common::DebugCounters::SubmitOrigin::Finish);
 	CheckActive();
 	if (!m_command.IsInvalid()) {
 		Submit();
@@ -179,6 +208,8 @@ void CommandScheduler::Wait(uint64_t tick, bool trace_download) {
 			using Common::DebugCounters::FaultCounter;
 			uint64_t submitted_tick = 0;
 			{
+				Common::DebugCounters::ScopedSubmitOrigin origin(
+				    Common::DebugCounters::SubmitOrigin::Download);
 				Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::DownloadSubmitNs);
 				submitted_tick = Submit();
 			}
@@ -190,7 +221,10 @@ void CommandScheduler::Wait(uint64_t tick, bool trace_download) {
 				Common::DebugCounters::AddFault(FaultCounter::DownloadTickLag, tick - known);
 			}
 			{
-				Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::DownloadSemaNs);
+				Common::DebugCounters::ScopedFaultTimer timer(
+				    FaultCounter::DownloadSemaNs,
+				    Common::DebugCounters::DownloadSemaOriginCounter(
+				        Common::DebugCounters::CurrentReadOrigin()));
 				m_master.Wait(tick);
 			}
 			{
@@ -357,6 +391,7 @@ void CommandScheduler::RecordDebugOp(std::string op) {
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
 
+	const bool had_work = m_command.HasRecordedWork();
 	m_command.End();
 	const auto buffer   = m_command.m_buffer;
 	auto&      graphics = m_graphics;
@@ -389,6 +424,11 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 	Common::DebugCounters::AddFault(Common::DebugCounters::FaultCounter::SchedulerSubmits);
+	Common::DebugCounters::AddOriginSubmit();
+	if (!had_work) {
+		Common::DebugCounters::AddFault(
+		    Common::DebugCounters::FaultCounter::SchedulerEmptySubmits);
+	}
 
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
