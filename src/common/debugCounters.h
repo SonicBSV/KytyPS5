@@ -93,6 +93,10 @@ enum class FaultCounter {
 	OriginUnmap,
 	OriginHostInvalidate,
 	OriginTexExpand,
+	OriginIndirectDispatch,
+	OriginIndirectDrawCount,
+	OriginNumInstances,
+	OriginSrtWalker,
 	OriginOther,
 	DownloadWriteFlush,
 	WriteHoldEntered,
@@ -111,6 +115,10 @@ enum class ReadOrigin : uint8_t {
 	Unmap,
 	HostInvalidate,
 	TexExpand,
+	IndirectDispatch,
+	IndirectDrawCount,
+	NumInstancesRead,
+	SrtWalker,
 	Other,
 };
 
@@ -140,22 +148,16 @@ inline void AddFault(FaultCounter counter, uint64_t value = 1) noexcept {
 
 class ScopedReadOrigin final {
 public:
+	// Always save/set/restore TLS: config load/shutdown can flip g_fault_enabled mid-scope.
 	explicit ScopedReadOrigin(ReadOrigin origin) noexcept
-	    : m_traced(FaultTraceEnabled()), m_previous(Detail::t_read_origin) {
-		if (m_traced) {
-			Detail::t_read_origin = origin;
-		}
+	    : m_previous(Detail::t_read_origin) {
+		Detail::t_read_origin = origin;
 	}
-	~ScopedReadOrigin() noexcept {
-		if (m_traced) {
-			Detail::t_read_origin = m_previous;
-		}
-	}
+	~ScopedReadOrigin() noexcept { Detail::t_read_origin = m_previous; }
 	ScopedReadOrigin(const ScopedReadOrigin&)            = delete;
 	ScopedReadOrigin& operator=(const ScopedReadOrigin&) = delete;
 
 private:
-	bool       m_traced;
 	ReadOrigin m_previous;
 };
 
@@ -174,6 +176,10 @@ inline void AddOriginDownload() noexcept {
 		case ReadOrigin::Unmap: counter = FaultCounter::OriginUnmap; break;
 		case ReadOrigin::HostInvalidate: counter = FaultCounter::OriginHostInvalidate; break;
 		case ReadOrigin::TexExpand: counter = FaultCounter::OriginTexExpand; break;
+		case ReadOrigin::IndirectDispatch: counter = FaultCounter::OriginIndirectDispatch; break;
+		case ReadOrigin::IndirectDrawCount: counter = FaultCounter::OriginIndirectDrawCount; break;
+		case ReadOrigin::NumInstancesRead: counter = FaultCounter::OriginNumInstances; break;
+		case ReadOrigin::SrtWalker: counter = FaultCounter::OriginSrtWalker; break;
 		case ReadOrigin::Other: break;
 	}
 	AddFault(counter);

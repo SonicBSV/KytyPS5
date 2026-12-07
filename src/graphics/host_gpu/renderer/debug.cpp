@@ -50,7 +50,8 @@ void report_fault_trace_if_due() {
 	    "gpurd={} unreg={} cp_clean={} find={:.1f}ms | dl={} empty={} {:.2f}MiB blocked={} "
 	    "wfl={} wait={:.1f}ms publish={:.1f}ms | tex={:.1f}ms heap={:.1f}ms "
 	    "mprotect={}({:.1f}ms) rewatch={}({:.2f}MiB) hold={}/{}/{} | "
-	    "orig f/s/v/i/h/t/u/k/x/o={}/{}/{}/{}/{}/{}/{}/{}/{}/{}\n",
+	    "orig f/s/v/i/d/c/n/w/h/t/u/k/x/o="
+	    "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}\n",
 	    get(FaultCounter::ReadFaults), get(FaultCounter::WriteFaults),
 	    get(FaultCounter::WriteBackHits), ms(FaultCounter::WriteBackWaitNs),
 	    get(FaultCounter::BufferFastWrites), get(FaultCounter::BufferSyncCalls),
@@ -68,7 +69,9 @@ void report_fault_trace_if_due() {
 	    get(FaultCounter::WriteHoldEntered), get(FaultCounter::WriteHoldKept),
 	    get(FaultCounter::WriteHoldExpired), get(FaultCounter::OriginFault),
 	    get(FaultCounter::OriginSpec), get(FaultCounter::OriginVertex),
-	    get(FaultCounter::OriginIndirect), get(FaultCounter::OriginImageHeap),
+	    get(FaultCounter::OriginIndirect), get(FaultCounter::OriginIndirectDispatch),
+	    get(FaultCounter::OriginIndirectDrawCount), get(FaultCounter::OriginNumInstances),
+	    get(FaultCounter::OriginSrtWalker), get(FaultCounter::OriginImageHeap),
 	    get(FaultCounter::OriginTexView), get(FaultCounter::OriginUnmap),
 	    get(FaultCounter::OriginHostInvalidate), get(FaultCounter::OriginTexExpand),
 	    get(FaultCounter::OriginOther)));

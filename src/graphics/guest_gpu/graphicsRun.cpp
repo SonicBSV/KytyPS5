@@ -705,7 +705,7 @@ void CommandProcessor::SetNumInstances(uint32_t num_instances) {
 uint32_t CommandProcessor::NumInstances() {
 	if (m_num_instances_addr != 0) {
 		Common::DebugCounters::ScopedReadOrigin origin(
-		    Common::DebugCounters::ReadOrigin::IndirectArgs);
+		    Common::DebugCounters::ReadOrigin::NumInstancesRead);
 		LibKernel::Memory::ReadGuestMemory(m_num_instances_addr, &m_num_instances,
 		                                   sizeof(m_num_instances));
 		m_num_instances_addr = 0;
@@ -845,6 +845,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	    Common::DebugCounters::ReadOrigin::IndirectArgs);
 	uint32_t guest_count = 0;
 	if (count_addr != nullptr) {
+		Common::DebugCounters::ScopedReadOrigin count_origin(
+		    Common::DebugCounters::ReadOrigin::IndirectDrawCount);
 		LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(count_addr), &guest_count,
 		                                   sizeof(guest_count));
 	}
@@ -921,7 +923,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		vk::DispatchIndirectCommand args;
 		Common::DebugCounters::ScopedReadOrigin origin(
-		    Common::DebugCounters::ReadOrigin::IndirectArgs);
+		    Common::DebugCounters::ReadOrigin::IndirectDispatch);
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;

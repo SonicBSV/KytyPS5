@@ -647,6 +647,8 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			// needs no readback. Otherwise the load retries once its fault is handled, or
 			// reads zero.
 			uint32_t value = 0;
+			Common::DebugCounters::ScopedReadOrigin read_origin(
+			    Common::DebugCounters::ReadOrigin::SrtWalker);
 			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);

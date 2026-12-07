@@ -28,7 +28,9 @@ namespace {
 constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
 // GPU-modified ranges come as many small scattered islands, so a readback widens to a window.
-constexpr uint64_t DownloadWindowSize = 512 * 1024;
+constexpr uint64_t DownloadWindowSize       = 512 * 1024;
+// Backing readers walk dense SRT/V#/indirect tables: coalesce nearby dirty pages per wait.
+constexpr uint64_t BackingReadWindowSize    = 32 * 1024;
 
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
                                         StreamBuffer& staging, uint64_t size, uint64_t alignment,
@@ -338,13 +340,13 @@ void BufferCache::ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, b
 		}
 		auto& buffer = m_slot_buffers[id];
 		if (IsRegionGpuModified(vaddr, size)) {
-			const auto window = exact ? TRACKER_PAGE_SIZE : DownloadWindowSize;
+			const auto window = exact ? BackingReadWindowSize : DownloadWindowSize;
 			const auto start =
 			    std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
-			const auto end =
-			    std::min(exact ? Common::AlignUp(vaddr + size, window)
-			                   : std::max(start + window, vaddr + size),
-			             buffer.CpuAddress() + buffer.Size());
+			const auto span_end = exact ? Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE)
+			                            : vaddr + size;
+			const auto end = std::min(std::max(start + window, span_end),
+			                          buffer.CpuAddress() + buffer.Size());
 			if (is_write) {
 				Common::DebugCounters::AddFault(FaultCounter::DownloadWriteFlush);
 			}

@@ -54,7 +54,7 @@ public:
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
-	// Backing-store readers touch no neighboring guest pages, so only unmark covering pages.
+	// Backing-store readers touch no neighboring guest pages, so coalesce a 32-KiB window.
 	void                   ReadExactMemory(uint64_t vaddr, uint64_t size);
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
