@@ -127,6 +127,9 @@ enum class FaultCounter {
 	RebindBuffersNs,
 	RebindImagesNs,
 	CommitBindingsNs,
+	StreamPolls,
+	StreamWaits,
+	StreamWaitNs,
 	Count
 };
 
@@ -181,10 +184,31 @@ struct DirtyReadInfo {
 	std::array<DirtyWriterInfo, 4>  writers {};
 	bool                            sampled      = false;
 };
-inline thread_local DirtyReadInfo t_last_dirty_read {};
-inline std::atomic<uint32_t>      g_srt_samples {0};
-inline std::atomic<uint32_t>      g_dispatch_samples {0};
+struct FaultCallSite {
+	uint64_t rip           = 0;
+	uint64_t vaddr         = 0;
+	uint32_t tid           = 0;
+	bool     on_gpu_thread = false;
+	char     access        = 'r';
+};
+struct FaultReadSample {
+	FaultCallSite           site {};
+	bool                    near_ok = false;
+	std::array<uint32_t, 4> near {};
+	DirtyReadInfo           last {};
+};
+struct FaultSampleSlot {
+	std::atomic<uint32_t> state {0}; // 0 free, 1 filling, 2 ready, 3 draining
+	FaultReadSample       sample {};
+};
+inline thread_local DirtyReadInfo     t_last_dirty_read {};
+inline thread_local FaultCallSite     t_fault_call_site {};
+inline std::atomic<uint32_t>          g_srt_samples {0};
+inline std::atomic<uint32_t>          g_dispatch_samples {0};
+inline std::atomic<uint32_t>          g_fault_samples {0};
+inline std::array<FaultSampleSlot, 8> g_fault_read_slots {};
 } // namespace Detail
+
 
 [[nodiscard]] inline bool FaultTraceEnabled() noexcept {
 	return Detail::g_fault_enabled.load(std::memory_order_relaxed);
@@ -200,6 +224,23 @@ inline void AddFault(FaultCounter counter, uint64_t value = 1) noexcept {
 	}
 	Detail::g_fault_counters[static_cast<int>(counter)].fetch_add(value, std::memory_order_relaxed);
 }
+
+class ScopedFaultCallSite final {
+public:
+	ScopedFaultCallSite(uint64_t rip, uint64_t vaddr, uint32_t tid, bool on_gpu_thread,
+	                    char access) noexcept
+	    : m_previous(Detail::t_fault_call_site) {
+		if (FaultTraceEnabled()) {
+			Detail::t_fault_call_site = {rip, vaddr, tid, on_gpu_thread, access};
+		}
+	}
+	~ScopedFaultCallSite() noexcept { Detail::t_fault_call_site = m_previous; }
+	ScopedFaultCallSite(const ScopedFaultCallSite&)            = delete;
+	ScopedFaultCallSite& operator=(const ScopedFaultCallSite&) = delete;
+
+private:
+	Detail::FaultCallSite m_previous;
+};
 
 class ScopedReadOrigin final {
 public:
@@ -343,10 +384,50 @@ inline void AddDirtyWriter(uint64_t vaddr, uint64_t size, uint64_t tick, char ki
 	return false;
 }
 
+// Lock-free POD handoff out of the access-violation path; symbolization runs outside it.
+inline void PublishFaultReadSample(Detail::FaultReadSample sample) noexcept {
+	if (!FaultTraceEnabled() || sample.site.vaddr == 0) {
+		return;
+	}
+	constexpr uint32_t kLimit = 6;
+	auto               count  = Detail::g_fault_samples.load(std::memory_order_relaxed);
+	for (;;) {
+		if (count >= kLimit) {
+			return;
+		}
+		if (Detail::g_fault_samples.compare_exchange_weak(count, count + 1,
+		                                                  std::memory_order_relaxed)) {
+			break;
+		}
+	}
+	for (auto& slot: Detail::g_fault_read_slots) {
+		uint32_t expected = 0;
+		if (!slot.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+			continue;
+		}
+		slot.sample = std::move(sample);
+		slot.state.store(2, std::memory_order_release);
+		return;
+	}
+}
+
+template <typename Func>
+inline void DrainFaultReadSamples(Func&& func) {
+	for (auto& slot: Detail::g_fault_read_slots) {
+		uint32_t expected = 2;
+		if (!slot.state.compare_exchange_strong(expected, 3, std::memory_order_acq_rel)) {
+			continue;
+		}
+		func(slot.sample);
+		slot.state.store(0, std::memory_order_release);
+	}
+}
+
 // Drains the interval totals for the GPU thread's periodic report.
 inline bool TakeFaultSnapshot(uint64_t* out) noexcept {
 	Detail::g_srt_samples.store(0, std::memory_order_relaxed);
 	Detail::g_dispatch_samples.store(0, std::memory_order_relaxed);
+	Detail::g_fault_samples.store(0, std::memory_order_relaxed);
 	bool any = false;
 	for (size_t i = 0; i < static_cast<size_t>(FaultCounter::Count); ++i) {
 		out[i] = Detail::g_fault_counters[i].exchange(0, std::memory_order_relaxed);

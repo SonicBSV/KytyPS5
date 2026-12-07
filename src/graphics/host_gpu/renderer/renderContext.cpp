@@ -93,7 +93,9 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 			m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
 		}
 	} else {
-		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+		// Retrying the access needs its page, not a 512 KiB window that re-arms write watch on
+		// up to 127 neighbouring GPU-owned pages for one scalar/fence read.
+		m_buffer_cache.ReadExactMemory(fault_vaddr, fault_size);
 	}
 	return true;
 }

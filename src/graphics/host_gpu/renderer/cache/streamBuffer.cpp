@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -311,10 +312,19 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
 	}
 	while (requested_upper_bound > wait_bound && wait_cursor < *invalidation_mark) {
 		const auto& watch = watches[wait_cursor];
-		if (!Scheduler().IsFree(watch.tick) && !allow_wait) {
-			return false;
+		if (!Scheduler().IsFree(watch.tick)) {
+			if (!allow_wait) {
+				Common::DebugCounters::AddFault(
+				    Common::DebugCounters::FaultCounter::StreamPolls);
+				return false;
+			}
+			Common::DebugCounters::AddFault(Common::DebugCounters::FaultCounter::StreamWaits);
+			Common::DebugCounters::ScopedFaultTimer wait_timer(
+			    Common::DebugCounters::FaultCounter::StreamWaitNs);
+			Scheduler().Wait(watch.tick);
+		} else {
+			Scheduler().Wait(watch.tick);
 		}
-		Scheduler().Wait(watch.tick);
 		if (Usage() == MemoryUsage::Download) {
 			Scheduler().WaitPriorityOperations(watch.tick);
 		}

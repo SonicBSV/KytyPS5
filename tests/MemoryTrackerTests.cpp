@@ -2,6 +2,7 @@
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/backingScalarAccess.h"
 
 #include <atomic>
 #include <chrono>
@@ -1358,6 +1359,33 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 
 } // namespace Libs::LibKernel::Memory
 
+static void TestBackingScalarPolicy() {
+  using Libs::Graphics::CanReadFenceBacking;
+  using Libs::Graphics::CanWriteLabelBacking;
+  for (bool valid : {false, true}) {
+    for (bool gpu_modified : {false, true}) {
+      for (bool has_gpu_dirty : {false, true}) {
+        Check(CanReadFenceBacking(valid, gpu_modified) == (valid && gpu_modified),
+              "fence backing read truth table");
+        const bool write_ok = valid && gpu_modified && !has_gpu_dirty;
+        Check(CanWriteLabelBacking(valid, gpu_modified, has_gpu_dirty) == write_ok,
+              "label backing write truth table");
+      }
+    }
+  }
+  // Non-GPU guest memory and unmapped pointers always keep direct volatile access.
+  Check(!CanReadFenceBacking(false, true), "non-GPU range must not read backing");
+  Check(!CanWriteLabelBacking(false, true, false), "non-GPU range must not write backing");
+  // Clean CPU pages keep the write watcher; direct stores fault only when needed.
+  Check(!CanReadFenceBacking(true, false), "CPU-clean page must keep direct read");
+  Check(!CanWriteLabelBacking(true, false, false), "CPU-clean page must keep write watch");
+  // Exact overlap with GPU-written bytes must never read stale backing or skip download.
+  Check(CanReadFenceBacking(true, true), "GPU-owned page reads exact backing");
+  Check(!CanWriteLabelBacking(true, true, true), "GPU-dirty overlap must fault and download");
+  // False sharing beside GPU-written bytes reads/writes the current backing alias.
+  Check(CanWriteLabelBacking(true, true, false), "false sharing writes backing alias");
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
@@ -1368,6 +1396,7 @@ int main(int argc, char **argv) {
   }
   TestGuestRange();
   TestRangeSet();
+  TestBackingScalarPolicy();
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();

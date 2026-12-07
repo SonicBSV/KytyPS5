@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
+#include "common/stringUtils.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -12,10 +13,70 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <fmt/format.h>
+#include <iterator>
+#include <memory>
 #include <string>
 
+#if defined(__linux__)
+#include <cxxabi.h>
+#include <dlfcn.h>
+#endif
+
 namespace Libs::Graphics {
+
+namespace {
+
+std::string describe_host_rip(uint64_t rip) {
+#if defined(__linux__)
+	Dl_info info {};
+	if (dladdr(reinterpret_cast<void*>(rip), &info) == 0) {
+		return {};
+	}
+	std::string out = Common::FilenameWithoutDirectory(info.dli_fname != nullptr
+	                                                       ? info.dli_fname
+	                                                       : "?");
+	const auto base = reinterpret_cast<uint64_t>(
+	    info.dli_saddr != nullptr ? info.dli_saddr : info.dli_fbase);
+	if (info.dli_sname != nullptr) {
+		int                              status = -1;
+		std::unique_ptr<char, void (*)(void*)> demangled(
+		    abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &status), std::free);
+		fmt::format_to(std::back_inserter(out), "!{}",
+		               status == 0 && demangled ? demangled.get() : info.dli_sname);
+	}
+	fmt::format_to(std::back_inserter(out), "+0x{:x}", rip >= base ? rip - base : 0);
+	return out;
+#else
+	(void)rip;
+	return {};
+#endif
+}
+
+void report_fault_read_samples() {
+	Common::DebugCounters::DrainFaultReadSamples([](const auto& sample) {
+		const auto& site = sample.site;
+		const auto& last = sample.last;
+		std::string writers;
+		for (uint32_t i = 0; i < last.writer_count; ++i) {
+			const auto& w = last.writers[i];
+			fmt::format_to(std::back_inserter(writers),
+			               " {}:[0x{:x}+0x{:x}(off=0x{:x})@{} tag=0x{:x}]", w.kind,
+			               w.vaddr, w.size, site.vaddr - w.vaddr, w.tick, w.tag);
+		}
+		const auto symbol = describe_host_rip(site.rip);
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "ReadbackSample f: {} thr={} tid={} rip=0x{:x} {} addr=0x{:x} "
+		    "dirty=[0x{:x},0x{:x}) near{}={:08x} {:08x} {:08x} {:08x} writers={}\n",
+		    site.access, site.on_gpu_thread ? "gpu" : "caller", site.tid, site.rip,
+		    symbol, site.vaddr, last.dirty_begin, last.dirty_end,
+		    sample.near_ok ? "" : "(unbacked)", sample.near[0], sample.near[1],
+		    sample.near[2], sample.near[3], writers));
+	});
+}
+
+} // namespace
 
 void report_fault_trace_if_due() {
 	using Common::DebugCounters::FaultCounter;
@@ -39,7 +100,9 @@ void report_fault_trace_if_due() {
 		return;
 	}
 	std::array<uint64_t, static_cast<size_t>(FaultCounter::Count)> v {};
-	if (!Common::DebugCounters::TakeFaultSnapshot(v.data())) {
+	const bool any = Common::DebugCounters::TakeFaultSnapshot(v.data());
+	report_fault_read_samples();
+	if (!any) {
 		return;
 	}
 	const auto get = [&](FaultCounter c) { return v[static_cast<size_t>(c)]; };
@@ -51,7 +114,8 @@ void report_fault_trace_if_due() {
 	    "wfl={} wait={:.1f}ms(sub={:.1f} sem={:.1f}[f{:.1f} d{:.1f} w{:.1f} o{:.1f}] "
 	    "next={:.1f} done={} lag={}) publish={:.1f}ms | "
 	    "qsub={}(skip={} empty={} dl/cp/fl/wb/fin/sw/ot={}/{}/{}/{}/{}/{}/{}) "
-	    "cpu mat/fb/rb/ri/cm={:.1f}/{:.1f}/{:.1f}/{:.1f}/{:.1f}ms | tex={:.1f}ms heap={:.1f}ms "
+	    "cpu mat/fb/rb/ri/cm={:.1f}/{:.1f}/{:.1f}/{:.1f}/{:.1f}ms "
+	    "stream={}/{}({:.1f}ms) | tex={:.1f}ms heap={:.1f}ms "
 	    "mprotect={}({:.1f}ms) rewatch={}({:.2f}MiB) hold={}/{}/{} | "
 	    "orig f/s/v/i/d/c/n/w/h/t/u/k/x/o="
 	    "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}\n",
@@ -77,6 +141,8 @@ void report_fault_trace_if_due() {
 	    get(FaultCounter::SubmitOther), ms(FaultCounter::MaterializeNs),
 	    ms(FaultCounter::FindBuffersNs), ms(FaultCounter::RebindBuffersNs),
 	    ms(FaultCounter::RebindImagesNs), ms(FaultCounter::CommitBindingsNs),
+	    get(FaultCounter::StreamWaits), get(FaultCounter::StreamPolls),
+	    ms(FaultCounter::StreamWaitNs),
 	    ms(FaultCounter::TexInvalidateNs), ms(FaultCounter::HeapInvalidateNs),
 	    get(FaultCounter::PageProtectCalls), ms(FaultCounter::PageProtectNs),
 	    get(FaultCounter::UploadRewatchRanges),

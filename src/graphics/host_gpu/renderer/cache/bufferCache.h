@@ -91,6 +91,8 @@ public:
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+	// Host/CP scalar beside GPU-dirty bytes updates the backing alias without faulting the page.
+	[[nodiscard]] bool TryWriteLabelBacking(uint64_t vaddr, const void* data, uint64_t size);
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
@@ -144,6 +146,8 @@ private:
 		char     kind  = 'U';
 	};
 	static constexpr uint32_t WRITE_BIND_TRACE_COUNT = 1024;
+	uint32_t PickWriteBindTraces(uint64_t vaddr,
+	                             std::array<WriteBindTrace, 4>& picked) const noexcept;
 
 	using PageTable = MultiLevelPageTable<BufferId, CACHING_PAGEBITS, 44, 20>;
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));

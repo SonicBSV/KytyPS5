@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
+#include "graphics/host_gpu/renderer/cache/backingScalarAccess.h"
+
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
@@ -323,13 +325,19 @@ void BufferCache::ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, b
 	}
 	const bool on_gpu_thread = GuestGpu::IsGpuThread();
 	const auto caller_origin = Common::DebugCounters::Detail::t_read_origin;
+	const auto call_site =
+	    caller_origin == Common::DebugCounters::ReadOrigin::Fault
+	        ? Common::DebugCounters::Detail::t_fault_call_site
+	        : Common::DebugCounters::Detail::FaultCallSite {};
 	if (!on_gpu_thread) {
 		Common::DebugCounters::AddFault(FaultCounter::BufferSyncCalls);
 	} else {
 		Common::DebugCounters::AddFault(FaultCounter::BufferGpuThreadCalls);
 	}
-	auto run = [this, vaddr, size, is_write, exact, caller_origin] {
+	auto run = [this, vaddr, size, is_write, exact, caller_origin, call_site] {
 		Common::DebugCounters::ScopedReadOrigin origin(caller_origin);
+		Common::DebugCounters::Detail::FaultReadSample fault_sample {};
+		fault_sample.site = call_site;
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			Common::DebugCounters::AddFault(FaultCounter::BufferUnregisteredWrites);
 			return;
@@ -342,9 +350,26 @@ void BufferCache::ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, b
 		auto& buffer = m_slot_buffers[id];
 		if (IsRegionGpuModified(vaddr, size)) {
 			if (exact && Common::DebugCounters::FaultTraceEnabled()) {
+				// Page bounds also cover false sharing beside the requested scalar.
+				const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+				const auto page_size =
+				    Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - page;
 				const auto [dirty_begin, dirty_end] =
-				    m_gpu_modified_ranges.OverlappingBounds(vaddr, size);
+				    m_gpu_modified_ranges.OverlappingBounds(page, page_size);
 				Common::DebugCounters::RecordDirtyRead(vaddr, size, dirty_begin, dirty_end);
+				if (fault_sample.site.vaddr != 0) {
+					std::array<WriteBindTrace, 4> picked {};
+					auto& info         = fault_sample.last;
+					info.vaddr         = vaddr;
+					info.size          = size;
+					info.dirty_begin   = dirty_begin;
+					info.dirty_end     = dirty_end;
+					info.writer_count  = PickWriteBindTraces(vaddr, picked);
+					for (uint32_t i = 0; i < info.writer_count; ++i) {
+						const auto& p   = picked[i];
+						info.writers[i] = {p.vaddr, p.size, p.tick, p.tag, p.kind};
+					}
+				}
 			}
 			const auto window = exact ? BackingReadWindowSize : DownloadWindowSize;
 			const auto start =
@@ -365,6 +390,13 @@ void BufferCache::ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, b
 		if (is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 			QueueBdaSync(vaddr, size);
+		}
+		if (fault_sample.site.vaddr != 0) {
+			// Raw backing peek only: diagnostics must never trigger a second readback.
+			const auto near_addr = vaddr & ~uint64_t {15};
+			fault_sample.near_ok = LibKernel::Memory::TryReadBacking(
+			    near_addr, fault_sample.near.data(), sizeof(fault_sample.near));
+			Common::DebugCounters::PublishFaultReadSample(std::move(fault_sample));
 		}
 	};
 	if (on_gpu_thread) {
@@ -592,13 +624,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
-void BufferCache::RecordWriteBindTraces(uint64_t vaddr) const noexcept {
-	if (!Common::DebugCounters::FaultTraceEnabled()) {
-		return;
-	}
+uint32_t BufferCache::PickWriteBindTraces(
+    uint64_t vaddr, std::array<WriteBindTrace, 4>& picked) const noexcept {
 	// One bind per draw window can be hundreds of buffers back; keep the latest two distinct
 	// ranges plus the narrowest and widest covering binds across the ring.
-	std::array<WriteBindTrace, 4> picked {};
 	uint32_t                      count   = 0;
 	bool                          narrow  = false;
 	bool                          wide    = false;
@@ -634,6 +663,15 @@ void BufferCache::RecordWriteBindTraces(uint64_t vaddr) const noexcept {
 			picked[count++] = *extra;
 		}
 	}
+	return count;
+}
+
+void BufferCache::RecordWriteBindTraces(uint64_t vaddr) const noexcept {
+	if (!Common::DebugCounters::FaultTraceEnabled()) {
+		return;
+	}
+	std::array<WriteBindTrace, 4> picked {};
+	const uint32_t count = PickWriteBindTraces(vaddr, picked);
 	for (uint32_t i = 0; i < count; ++i) {
 		Common::DebugCounters::AddDirtyWriter(picked[i].vaddr, picked[i].size, picked[i].tick,
 		                                      picked[i].kind, picked[i].tag);
@@ -775,6 +813,16 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size) {
 	return m_gpu_modified_ranges.Intersects(vaddr, size);
+}
+
+bool BufferCache::TryWriteLabelBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	const bool valid        = GuestRange {vaddr, size}.Valid();
+	const bool gpu_modified = valid && IsRegionGpuModified(vaddr, size);
+	if (!CanReadFenceBacking(valid, gpu_modified)) {
+		return false;
+	}
+	return CanWriteLabelBacking(valid, gpu_modified, HasGpuDirtyBytes(vaddr, size)) &&
+	       LibKernel::Memory::TryWriteBacking(vaddr, data, size);
 }
 
 bool BufferCache::HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size) {

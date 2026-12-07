@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/cache/backingScalarAccess.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -257,6 +258,18 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 	return false;
 }
 
+bool ReadCpFenceBacking(RenderContext& context, uint64_t addr, void* out, uint32_t size) {
+	auto&      buffers = context.GetBufferCache();
+	const bool valid   = GuestRange {addr, size}.Valid();
+	if (!CanReadFenceBacking(valid, valid && buffers.IsRegionGpuModified(addr, size))) {
+		return false;
+	}
+	// Overlapping a written V# downloads exact GPU bytes; false sharing beside GPU-written
+	// neighbours is already current in the backing alias and must not submit + wait.
+	Common::DebugCounters::ScopedReadOrigin origin(Common::DebugCounters::ReadOrigin::Other);
+	return LibKernel::Memory::TryReadBufferBacking(addr, out, size);
+}
+
 template <typename T>
 void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op) {
 	EXIT_IF(addr == nullptr);
@@ -264,7 +277,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
+	if (!TestWaitRegMemValue(ReadCpFenceValue(m_renderer, addr), ref, mask, func)) {
 		SuspendPm4();
 	}
 }
@@ -275,12 +288,18 @@ template void CommandProcessor::WaitRegMem<uint64_t>(uint32_t, const uint64_t*, 
                                                      uint32_t);
 
 void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) {
-	if (signal) {
-		*counter = write ? 1u : *counter + 1u;
-	} else if (*counter == 0) {
+	EXIT_IF(counter == nullptr);
+	const auto     vaddr = reinterpret_cast<uint64_t>(counter);
+	const uint64_t old   = ReadCpFenceValue(m_renderer, counter);
+	if (!signal && old == 0) {
 		SuspendPm4();
-	} else {
-		(*counter)--;
+		return;
+	}
+	const uint64_t next = signal ? (write ? 1u : old + 1u) : old - 1u;
+	// GPU-clean CPU stores keep the write watcher; beside GPU-dirty bytes the backing alias
+	// holds the scalar without downloading the page.
+	if (!m_renderer.GetBufferCache().TryWriteLabelBacking(vaddr, &next, sizeof(next))) {
+		*counter = next;
 	}
 }
 
@@ -743,11 +762,13 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 				value += end - begin;
 			}
 		} break;
-		case 0x03:
+		case 0x03: {
 			// The wait selector applies only to Z-pass query readiness.
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			value = *reinterpret_cast<const volatile uint64_t*>(address);
+			const auto* scalar = reinterpret_cast<const volatile uint64_t*>(address);
+			value = ReadCpFenceValue(m_renderer, scalar);
 			break;
+		}
 		default: EXIT("unknown predication op: 0x%08" PRIx32 "\n", op);
 	}
 	switch (condition) {
@@ -1003,11 +1024,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 	// downloads GPU-written bytes under the label before the store.
 	const auto write_label = [this, address](const void* value, uint64_t size) {
-		const auto vaddr   = reinterpret_cast<uint64_t>(address);
-		auto&      buffers = m_renderer.GetBufferCache();
-		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
-		    buffers.HasGpuDirtyBytes(vaddr, size) ||
-		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
+		const auto vaddr = reinterpret_cast<uint64_t>(address);
+		if (!m_renderer.GetBufferCache().TryWriteLabelBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
 		}
 	};

@@ -14,6 +14,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
@@ -701,9 +702,20 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
 		}
-		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
-			return true;
+		{
+			auto self = Libs::LibKernel::PthreadSelfOrNull();
+			const uint32_t tid =
+			    self == nullptr
+			        ? 0u
+			        : static_cast<uint32_t>(Libs::LibKernel::PthreadGetHostThreadId(self));
+			Common::DebugCounters::ScopedFaultCallSite call_site(
+			    info->exception_address, info->access_violation_vaddr, tid,
+			    Libs::Graphics::GuestGpu::IsGpuThread(),
+			    access == GpuAccess::Write ? 'w' : 'r');
+			if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+				return true;
+			}
 		}
 	}
 	// Report whatever guest context can be read safely before terminating: which guest thread

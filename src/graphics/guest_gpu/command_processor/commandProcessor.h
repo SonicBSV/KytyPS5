@@ -17,6 +17,19 @@ namespace Libs::Graphics {
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
+// Only GPU-owned pages use the backing alias; everything else faults/reads through *addr as before.
+[[nodiscard]] bool ReadCpFenceBacking(RenderContext& context, uint64_t addr, void* out,
+                                      uint32_t size);
+
+template <typename T>
+[[nodiscard]] T ReadCpFenceValue(RenderContext& context, const volatile T* addr) {
+	T value {};
+	if (!ReadCpFenceBacking(context, reinterpret_cast<uint64_t>(addr), &value, sizeof(value))) {
+		value = *addr;
+	}
+	return value;
+}
+
 enum class Pm4ProcessResult { Complete, Blocked };
 
 enum class ContextStateOperation : uint32_t {
@@ -70,6 +83,7 @@ public:
 	HW::Context&    GetCtx() { return m_ctx; }
 	HW::UserConfig& GetUcfg() { return m_ucfg; }
 	HW::Shader&     GetShCtx() { return m_sh_ctx; }
+	[[nodiscard]] RenderContext& GetRenderer() noexcept { return m_renderer; }
 
 	void SetIndexType(uint32_t index_type_and_size);
 	void SetIndexBaseAddress(uint64_t index_base_addr);
