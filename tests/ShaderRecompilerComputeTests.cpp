@@ -40986,7 +40986,8 @@ TestCase SynthesizedBufferStoreBda(u32 wave_size) {
   store_synth(0x1c, 17, 0xfffffffcu); // wrapping offset
 
   // UFC 6 addressing: OOB_SELECT=0, stride=4, idxen=1, offen=0.
-  AppendSMovLiteral(&code, 5, 4u << 16u);
+  // word1[15:0] keeps base_address[47:32] alongside stride in word1[29:16].
+  AppendSMovLiteral(&code, 5, (4u << 16u) | static_cast<u32>(GuestBase >> 32u));
   code.push_back(EncodeVop1(0x02, 6, Vgpr(24))); // v_readfirstlane_b32 s6, v24 (4 records)
   AppendSMovLiteral(&code, 7, 0x00016204u);
   AppendVMovU32(&code, 30, 2u);
@@ -41005,9 +41006,9 @@ TestCase SynthesizedBufferStoreBda(u32 wave_size) {
   AppendVMovLiteral(&code, 20, static_cast<u32>(GuestBase));
   AppendVMovLiteral(&code, 21, static_cast<u32>(GuestBase >> 32u));
   code.push_back(EncodeFlat0(0x0e, 0, 0)); // FLAT_LOAD_DWORDX4 v[0:3], v[20:21]
-  code.push_back(EncodeFlat1(0, 0, 0, 20));
-  code.push_back(EncodeFlat0(0x0c, 4, 16)); // FLAT_LOAD_DWORD v4, v[20:21] offset:16
-  code.push_back(EncodeFlat1(0, 0, 0, 20));
+  code.push_back(EncodeFlat1(0, 0x7d, 0, 20));
+  code.push_back(EncodeFlat0(0x0c, 0, 16)); // FLAT_LOAD_DWORD v4, v[20:21] offset:16
+  code.push_back(EncodeFlat1(4, 0x7d, 0, 20));
   for (u32 reg = 0; reg < 5; ++reg) AppendStoreVgpr(&code, reg, reg);
   AppendEnd(&code);
 
