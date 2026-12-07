@@ -1350,7 +1350,10 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 		if (block == nullptr || !visited.insert(block).second) return {};
 		for (const auto& inst: *block) {
 			if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) return {};
-			if (!inst.MayHaveSideEffects()) continue;
+			// LdsWaitBarrier only orders LDS: it accesses no memory itself, produces no value,
+			// and emits nothing unless the profile enables it for an LDS-writing shader.
+			if (inst.GetOpcode() == ValueOpcode::LdsWaitBarrier || !inst.MayHaveSideEffects())
+				continue;
 			if (store != nullptr || (BufferAccessOf(inst.GetOpcode()) != BufferAccess::Write &&
 			                         inst.GetOpcode() != ValueOpcode::ImageWrite))
 				return {};
