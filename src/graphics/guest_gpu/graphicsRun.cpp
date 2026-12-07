@@ -926,15 +926,21 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		    Common::DebugCounters::ReadOrigin::IndirectDispatch);
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		if (Common::DebugCounters::TakeReadbackSample(
-		        Common::DebugCounters::ReadOrigin::IndirectDispatch)) {
-			const auto last = Common::DebugCounters::LastDirtyRead();
+		        Common::DebugCounters::ReadOrigin::IndirectDispatch, args_addr, sizeof(args))) {
+			const auto  last = Common::DebugCounters::LastDirtyRead();
+			std::string writers;
+			for (uint32_t i = 0; i < last.writer_count; ++i) {
+				const auto& w = last.writers[i];
+				fmt::format_to(std::back_inserter(writers),
+				               " [0x{:x}+0x{:x}(off=0x{:x})@{}]", w.vaddr, w.size,
+				               args_addr - w.vaddr, w.tick);
+			}
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "ReadbackSample d: addr=0x{:x} dims={}x{}x{} dirty=[0x{:x},0x{:x}) "
-			    "({} KiB off={}) last=0x{:x}\n",
+			    "({} KiB off={}) writers={}\n",
 			    args_addr, args.x, args.y, args.z, last.dirty_begin, last.dirty_end,
-			    (last.dirty_end - last.dirty_begin) / 1024,
-			    last.dirty_end > last.dirty_begin ? args_addr - last.dirty_begin : 0,
-			    last.vaddr));
+			    (last.dirty_end - last.dirty_begin) / 1024, args_addr - last.dirty_begin,
+			    writers));
 		}
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;

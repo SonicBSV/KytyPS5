@@ -581,10 +581,38 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	TouchBuffer(buffer);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
 	if (is_written) {
+		if (Common::DebugCounters::FaultTraceEnabled()) {
+			m_write_bind_traces[m_write_bind_cursor++ % WRITE_BIND_TRACE_COUNT] = {
+			    vaddr, size, m_scheduler.CurrentTick()};
+		}
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 	}
 	return {&buffer, buffer.Offset(vaddr)};
+}
+
+void BufferCache::RecordWriteBindTraces(uint64_t vaddr) const noexcept {
+	if (!Common::DebugCounters::FaultTraceEnabled()) {
+		return;
+	}
+	std::array<WriteBindTrace, 4> picked {};
+	uint32_t                      count = 0;
+	for (uint32_t back = 0; back < WRITE_BIND_TRACE_COUNT && count < picked.size(); ++back) {
+		const auto& rec =
+		    m_write_bind_traces[(m_write_bind_cursor - 1u - back) % WRITE_BIND_TRACE_COUNT];
+		if (rec.size == 0 || vaddr < rec.vaddr || vaddr - rec.vaddr >= rec.size) {
+			continue;
+		}
+		const auto duplicate = std::ranges::any_of(
+		    std::span(picked).first(count),
+		    [&](const auto& item) { return item.vaddr == rec.vaddr && item.size == rec.size; });
+		if (!duplicate) {
+			picked[count++] = rec;
+		}
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		Common::DebugCounters::AddDirtyWriter(picked[i].vaddr, picked[i].size, picked[i].tick);
+	}
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {

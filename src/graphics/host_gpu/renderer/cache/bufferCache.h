@@ -56,6 +56,8 @@ public:
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Backing-store readers touch no neighboring guest pages, so coalesce a 32-KiB window.
 	void                   ReadExactMemory(uint64_t vaddr, uint64_t size);
+	// GPU-thread trace helper: records recent writable binds covering `vaddr` for the last read.
+	void                   RecordWriteBindTraces(uint64_t vaddr) const noexcept;
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
@@ -129,6 +131,13 @@ private:
 	};
 	static constexpr uint32_t STREAM_COPY_BITS = 10;
 
+	struct WriteBindTrace {
+		uint64_t vaddr = 0;
+		uint64_t size  = 0;
+		uint64_t tick  = 0;
+	};
+	static constexpr uint32_t WRITE_BIND_TRACE_COUNT = 128;
+
 	using PageTable = MultiLevelPageTable<BufferId, CACHING_PAGEBITS, 44, 20>;
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
@@ -173,6 +182,8 @@ private:
 	StreamBuffer                                      m_download_buffer;
 	StreamBuffer                                      m_device_buffer;
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
+	std::array<WriteBindTrace, WRITE_BIND_TRACE_COUNT> m_write_bind_traces {};
+	uint32_t                                          m_write_bind_cursor = 0;
 	uint64_t                                          m_draw_window = 0;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_total_used_memory  = 0;

@@ -1,6 +1,7 @@
 #ifndef KYTY_COMMON_DEBUG_COUNTERS_H_
 #define KYTY_COMMON_DEBUG_COUNTERS_H_
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -129,11 +130,18 @@ inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
 inline std::atomic<bool>       g_fault_enabled {false};
 inline std::atomic<uint64_t>   g_fault_counters[static_cast<int>(FaultCounter::Count)] {};
 inline thread_local ReadOrigin t_read_origin = ReadOrigin::Other;
+struct DirtyWriterInfo {
+	uint64_t vaddr = 0;
+	uint64_t size  = 0;
+	uint64_t tick  = 0;
+};
 struct DirtyReadInfo {
-	uint64_t vaddr       = 0;
-	uint64_t size        = 0;
-	uint64_t dirty_begin = 0;
-	uint64_t dirty_end   = 0;
+	uint64_t                        vaddr        = 0;
+	uint64_t                        size         = 0;
+	uint64_t                        dirty_begin  = 0;
+	uint64_t                        dirty_end    = 0;
+	uint32_t                        writer_count = 0;
+	std::array<DirtyWriterInfo, 4>  writers {};
 };
 inline thread_local DirtyReadInfo t_last_dirty_read {};
 inline std::atomic<uint32_t>      g_srt_samples {0};
@@ -200,19 +208,41 @@ inline void RecordDirtyRead(uint64_t vaddr, uint64_t size, uint64_t begin, uint6
 	if (!FaultTraceEnabled()) {
 		return;
 	}
-	Detail::t_last_dirty_read = {vaddr, size, begin, end};
+	Detail::t_last_dirty_read = {};
+	Detail::t_last_dirty_read.vaddr       = vaddr;
+	Detail::t_last_dirty_read.size        = size;
+	Detail::t_last_dirty_read.dirty_begin = begin;
+	Detail::t_last_dirty_read.dirty_end   = end;
+}
+
+// Appends a covering GPU-write bind after RecordDirtyRead for the same exact read.
+inline void AddDirtyWriter(uint64_t vaddr, uint64_t size, uint64_t tick) noexcept {
+	if (!FaultTraceEnabled()) {
+		return;
+	}
+	auto& info = Detail::t_last_dirty_read;
+	if (info.vaddr == 0 || info.writer_count >= info.writers.size()) {
+		return;
+	}
+	info.writers[info.writer_count++] = {vaddr, size, tick};
 }
 
 [[nodiscard]] inline Detail::DirtyReadInfo LastDirtyRead() noexcept {
 	return Detail::t_last_dirty_read;
 }
 
-// Bounded per 5 s interval so loading screens do not exhaust the sample before gameplay.
-[[nodiscard]] inline bool TakeReadbackSample(ReadOrigin origin) noexcept {
+// Bounded per 5 s interval so loading screens do not exhaust the sample before gameplay, and
+// skips reads already cleaned by a neighboring coalesced window.
+[[nodiscard]] inline bool TakeReadbackSample(ReadOrigin origin, uint64_t vaddr,
+                                             uint64_t size) noexcept {
 	if (!FaultTraceEnabled()) {
 		return false;
 	}
 	if (origin != ReadOrigin::SrtWalker && origin != ReadOrigin::IndirectDispatch) {
+		return false;
+	}
+	const auto& last = Detail::t_last_dirty_read;
+	if (last.vaddr != vaddr || last.size != size || last.dirty_end <= last.dirty_begin) {
 		return false;
 	}
 	auto& quota =

@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <fmt/format.h>
 #include <xbyak/xbyak.h>
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <string>
 #include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -170,6 +172,7 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 
 thread_local const Xbyak::CodeGenerator* t_running_walker   = nullptr;
 thread_local SrtWalkIdentity             t_running_identity {};
+thread_local const ResourcePlan*         t_running_plan     = nullptr;
 
 class RuntimeValidator {
 public:
@@ -1467,10 +1470,12 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	t_running_walker   = plan.srt_code.get();
 	t_running_identity = {static_cast<uint32_t>(plan.stage), plan.shader_hash};
+	t_running_plan     = &plan;
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
 	                                                     plan.srt_scratch.data(), runtime.shader_base);
 	t_running_walker   = nullptr;
 	t_running_identity = {};
+	t_running_plan     = nullptr;
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
@@ -1529,6 +1534,57 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 
 SrtWalkIdentity SrtWalkerActiveIdentity() noexcept {
 	return t_running_identity;
+}
+
+std::string DescribeActiveSrtPlan() {
+	const auto* plan = t_running_plan;
+	if (plan == nullptr) return {};
+	uint32_t written = 0;
+	for (const auto& buffer: plan->info.buffers) written += buffer.written ? 1u : 0u;
+	const auto& fill = plan->uniform_fill;
+	std::string out = fmt::format(
+	    "SrtPlan hash=0x{:016x} srt_reads={} src_reads={} cap_spec={} bufs={}(wr={}) imgs={} "
+	    "samps={} ufill={}/{}/{} desc=[",
+	    plan->shader_hash, plan->srt_reads.size(), plan->source_reads.size(),
+	    plan->capture_specialization_reads, plan->info.buffers.size(), written,
+	    plan->info.images.size(), plan->info.samplers.size(),
+	    !fill.pattern_size.IsEmpty(), !fill.element_count.IsEmpty(),
+	    std::ranges::count_if(fill.values, [](const Value& v) { return !v.IsEmpty(); }));
+	for (uint32_t i = 0; i < plan->descriptor_sources.size(); ++i) {
+		const auto& src = plan->descriptor_sources[i];
+		if (i != 0) fmt::format_to(std::back_inserter(out), " ");
+		uint32_t dynamic = 0;
+		for (uint32_t w = 0; w < src.dwords.size(); ++w) dynamic += !src.dwords[w].IsEmpty();
+		fmt::format_to(std::back_inserter(out), "{{{}:dw{}:dyn{}", i, src.dword_count, dynamic);
+		if (const auto& ind = src.indirect_descriptor) {
+			fmt::format_to(std::back_inserter(out),
+			               ":ind(t={},{},{},{},max={},sc={},idx={};key={},first={},mask={};"
+			               "wg={},{},{};srcs={}",
+			               ind->table_source, ind->table_stride, ind->table_offset,
+			               ind->table_immediate,
+			               ind->table_maximum ? fmt::format("{}", *ind->table_maximum) : "-",
+			               ind->table_scalar, ind->indexed, !ind->key_count.IsEmpty(),
+			               !ind->selector_first.IsEmpty(), !ind->selector_mask.IsEmpty(),
+			               ind->workgroup_axis, ind->workgroup_multiplier,
+			               ind->workgroup_shift, ind->sources.size());
+			if (const auto& sel = ind->selector) {
+				fmt::format_to(std::back_inserter(out),
+				               ";sel(g={},bs={},st={},off={},fr={},rs={},max={},rows={},"
+				               "br={},ranks={})",
+				               sel->global, sel->bitset, sel->stride, sel->offset,
+				               sel->first_record, sel->record_step, sel->maximum,
+				               sel->rows.has_value(), sel->byte_ranges.size(),
+				               sel->ranks.has_value());
+			}
+			if (const auto& ptr = ind->pointer_table) {
+				fmt::format_to(std::back_inserter(out), ";ptr({},{},{},{})", ptr->offset,
+				               ptr->stride, ptr->count, ptr->indexed);
+			}
+		}
+		fmt::format_to(std::back_inserter(out), "}}");
+	}
+	fmt::format_to(std::back_inserter(out), "]\n");
+	return out;
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {

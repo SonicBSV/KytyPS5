@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <span>
+#include <string>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -85,6 +86,8 @@ struct SrtWalkIdentity {
 };
 // Stage/hash of the plan whose walker is running on this thread, or zeroes outside WalkSrt.
 SrtWalkIdentity SrtWalkerActiveIdentity() noexcept;
+// Trace-only one-line summary of the running plan; empty outside WalkSrt.
+std::string DescribeActiveSrtPlan();
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

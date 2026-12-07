@@ -657,7 +657,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				return true;
 			}
 			if (Common::DebugCounters::TakeReadbackSample(
-			        Common::DebugCounters::ReadOrigin::SrtWalker)) {
+			        Common::DebugCounters::ReadOrigin::SrtWalker, info->r10, sizeof(value))) {
 				const auto last = Common::DebugCounters::LastDirtyRead();
 				const auto id   = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerActiveIdentity();
 				std::array<uint32_t, 4> near {};
@@ -665,15 +665,28 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				const bool near_ok =
 				    Libs::LibKernel::Memory::TryReadBacking(near_addr, near.data(),
 				                                            sizeof(near));
+				std::string writers;
+				for (uint32_t i = 0; i < last.writer_count; ++i) {
+					const auto& w = last.writers[i];
+					fmt::format_to(std::back_inserter(writers),
+					               " [0x{:x}+0x{:x}(off=0x{:x})@{}]", w.vaddr, w.size,
+					               info->r10 - w.vaddr, w.tick);
+				}
 				Log::WriteToConsoleAndLog(fmt::format(
 				    "ReadbackSample w: stage={} hash=0x{:016x} addr=0x{:x} val=0x{:08x} "
-				    "dirty=[0x{:x},0x{:x}) ({} KiB off={}) last=0x{:x} near{}="
-				    "{:08x} {:08x} {:08x} {:08x}\n",
+				    "dirty=[0x{:x},0x{:x}) ({} KiB off={}) near{}="
+				    "{:08x} {:08x} {:08x} {:08x} writers={}\n",
 				    id.stage, id.shader_hash, info->r10, value, last.dirty_begin,
 				    last.dirty_end, (last.dirty_end - last.dirty_begin) / 1024,
-				    last.dirty_end > last.dirty_begin ? info->r10 - last.dirty_begin : 0,
-				    last.vaddr, near_ok ? "" : "(unbacked)", near[0], near[1], near[2],
-				    near[3]));
+				    info->r10 - last.dirty_begin, near_ok ? "" : "(unbacked)", near[0],
+				    near[1], near[2], near[3], writers));
+				static std::array<std::atomic<uint64_t>, 16> seen {};
+				auto& slot = seen[(id.shader_hash >> 4u) % seen.size()];
+				if (slot.exchange(id.shader_hash, std::memory_order_relaxed) !=
+				    id.shader_hash) {
+					Log::WriteToConsoleAndLog(
+					    Libs::Graphics::ShaderRecompiler::IR::DescribeActiveSrtPlan());
+				}
 			}
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;
