@@ -33,6 +33,9 @@ inline bool gpu_stall_trace_enabled() {
 	return Config::GpuStallTraceEnabled() || graphics_debug_dump_enabled();
 }
 
+// GPU-thread only: emits at most one 5 s fault/readback summary under --gpu-stall-trace.
+void report_fault_trace_if_due();
+
 inline uint32_t render_target_mask_slot(uint32_t mask, uint32_t slot) {
 	return (mask >> (slot * 4u)) & 0x0fu;
 }

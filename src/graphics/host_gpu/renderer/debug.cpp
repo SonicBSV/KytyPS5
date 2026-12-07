@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -9,10 +10,56 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <fmt/format.h>
 #include <string>
 
 namespace Libs::Graphics {
+
+void report_fault_trace_if_due() {
+	using Common::DebugCounters::FaultCounter;
+	if (!Common::DebugCounters::FaultTraceEnabled()) {
+		return;
+	}
+	constexpr int64_t  interval_ns = 5'000'000'000ll;
+	static std::atomic<int64_t> next_report_ns {0};
+	const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                     std::chrono::steady_clock::now().time_since_epoch())
+	                     .count();
+	auto       due = next_report_ns.load(std::memory_order_relaxed);
+	if (now < due) {
+		return;
+	}
+	if (due != 0 && now - due > interval_ns * 6) {
+		due = now; // Do not burst after a pause with no GPU-thread wakeups.
+	}
+	if (!next_report_ns.compare_exchange_strong(due, now + interval_ns,
+	                                            std::memory_order_relaxed)) {
+		return;
+	}
+	std::array<uint64_t, static_cast<size_t>(FaultCounter::Count)> v {};
+	if (!Common::DebugCounters::TakeFaultSnapshot(v.data())) {
+		return;
+	}
+	const auto get = [&](FaultCounter c) { return v[static_cast<size_t>(c)]; };
+	const auto ms  = [&](FaultCounter c) { return static_cast<double>(get(c)) / 1'000'000.0; };
+	const auto mib = static_cast<double>(get(FaultCounter::DownloadBytes)) / (1024.0 * 1024.0);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "FaultTrace 5s: rd={} wr={} wb={}({:.1f}ms) | fast_wr={} sync={}(caller {:.1f}ms) "
+	    "unreg={} cp_clean={} find={:.1f}ms | dl={} empty={} {:.2f}MiB blocked={} "
+	    "wait={:.1f}ms publish={:.1f}ms | tex={:.1f}ms heap={:.1f}ms mprotect={}({:.1f}ms)\n",
+	    get(FaultCounter::ReadFaults), get(FaultCounter::WriteFaults),
+	    get(FaultCounter::WriteBackHits), ms(FaultCounter::WriteBackWaitNs),
+	    get(FaultCounter::BufferFastWrites), get(FaultCounter::BufferSyncCalls),
+	    ms(FaultCounter::BufferSyncCallerNs), get(FaultCounter::BufferUnregisteredWrites),
+	    get(FaultCounter::BufferCpClean), ms(FaultCounter::BufferFindNs),
+	    get(FaultCounter::DownloadCalls), get(FaultCounter::DownloadEmpty), mib,
+	    get(FaultCounter::DownloadBlocked), ms(FaultCounter::DownloadWaitNs),
+	    ms(FaultCounter::DownloadPublishNs), ms(FaultCounter::TexInvalidateNs),
+	    ms(FaultCounter::HeapInvalidateNs), get(FaultCounter::PageProtectCalls),
+	    ms(FaultCounter::PageProtectNs)));
+}
 
 static uint32_t render_target_first_bound_slot(const CommandBuffer& buffer) {
 	const auto& hw   = buffer.GetRegisters();

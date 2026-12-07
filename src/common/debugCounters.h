@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 
 namespace Common::DebugCounters {
@@ -57,11 +58,87 @@ enum class Counter {
 
 enum class Peak { ShaderCompileNs, PipelineCreateNs, Count };
 
+// Write/read-watch fault breakdown for --gpu-stall-trace. Same lock-free relaxed model as
+// Counter, enabled independently so the 5 s summary works without the perf overlay.
+enum class FaultCounter {
+	ReadFaults,
+	WriteFaults,
+	WriteBackHits,
+	WriteBackWaitNs,
+	BufferFastWrites, // CPU-clean write unprotected on the faulting thread, no CP round-trip
+	BufferSyncCalls,
+	BufferSyncCallerNs,
+	BufferUnregisteredWrites,
+	BufferCpClean, // CP callback found no GPU-dirty bytes to download
+	BufferFindNs,
+	DownloadCalls,
+	DownloadEmpty,
+	DownloadBytes,
+	DownloadBlocked, // GPU had not completed the readback tick before Wait
+	DownloadWaitNs,
+	DownloadPublishNs,
+	TexInvalidateNs,
+	HeapInvalidateNs,
+	PageProtectCalls,
+	PageProtectNs,
+	Count
+};
+
 namespace Detail {
 inline std::atomic<bool>     g_enabled {false};
 inline std::atomic<uint64_t> g_counters[static_cast<int>(Counter::Count)] {};
 inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
+inline std::atomic<bool>     g_fault_enabled {false};
+inline std::atomic<uint64_t> g_fault_counters[static_cast<int>(FaultCounter::Count)] {};
 } // namespace Detail
+
+[[nodiscard]] inline bool FaultTraceEnabled() noexcept {
+	return Detail::g_fault_enabled.load(std::memory_order_relaxed);
+}
+
+inline void SetFaultTraceEnabled(bool enabled) noexcept {
+	Detail::g_fault_enabled.store(enabled, std::memory_order_relaxed);
+}
+
+inline void AddFault(FaultCounter counter, uint64_t value = 1) noexcept {
+	if (!FaultTraceEnabled()) {
+		return;
+	}
+	Detail::g_fault_counters[static_cast<int>(counter)].fetch_add(value, std::memory_order_relaxed);
+}
+
+// Drains the interval totals for the GPU thread's periodic report.
+inline bool TakeFaultSnapshot(uint64_t* out) noexcept {
+	bool any = false;
+	for (size_t i = 0; i < static_cast<size_t>(FaultCounter::Count); ++i) {
+		out[i] = Detail::g_fault_counters[i].exchange(0, std::memory_order_relaxed);
+		any    = any || out[i] != 0;
+	}
+	return any;
+}
+
+class ScopedFaultTimer final {
+public:
+	explicit ScopedFaultTimer(FaultCounter duration) noexcept
+	    : m_duration(duration),
+	      m_start(FaultTraceEnabled() ? std::chrono::steady_clock::now()
+	                                  : std::chrono::steady_clock::time_point {}) {}
+	~ScopedFaultTimer() noexcept {
+		if (m_start == std::chrono::steady_clock::time_point {}) {
+			return;
+		}
+		AddFault(m_duration, static_cast<uint64_t>(
+		                         std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                             std::chrono::steady_clock::now() - m_start)
+		                             .count()));
+	}
+	ScopedFaultTimer(const ScopedFaultTimer&)            = delete;
+	ScopedFaultTimer& operator=(const ScopedFaultTimer&) = delete;
+
+private:
+	FaultCounter                          m_duration;
+	std::chrono::steady_clock::time_point m_start;
+};
 
 [[nodiscard]] inline bool Enabled() noexcept {
 	return Detail::g_enabled.load(std::memory_order_relaxed);

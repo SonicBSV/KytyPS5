@@ -168,10 +168,20 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		    m_gpu_modified_ranges.Subtract(address, bytes);
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
+	using Common::DebugCounters::FaultCounter;
+	if constexpr (!async) {
+		Common::DebugCounters::AddFault(FaultCounter::DownloadCalls);
+	}
 	if (copies.empty()) {
+		if constexpr (!async) {
+			Common::DebugCounters::AddFault(FaultCounter::DownloadEmpty);
+		}
 		return false;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	if constexpr (!async) {
+		Common::DebugCounters::AddFault(FaultCounter::DownloadBytes, total_size);
+	}
 
 	auto download = m_download_buffer.MapDownload(total_size, 64);
 	for (auto& copy: copies) {
@@ -218,9 +228,18 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		m_scheduler.DeferPriorityOperation(std::move(publish));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
-		m_scheduler.Wait(tick);
-		m_scheduler.WaitPriorityOperations(tick);
-		publish();
+		if (Common::DebugCounters::FaultTraceEnabled() && !m_scheduler.IsFree(tick)) {
+			Common::DebugCounters::AddFault(FaultCounter::DownloadBlocked);
+		}
+		{
+			Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::DownloadWaitNs);
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+		}
+		{
+			Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::DownloadPublishNs);
+			publish();
+		}
 	}
 	return true;
 }
@@ -283,16 +302,27 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
+	using Common::DebugCounters::FaultCounter;
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	m_scheduler.Context().GetGpu().SendCommandSync([this, vaddr, size, is_write] {
+	const bool on_gpu_thread = GuestGpu::IsGpuThread();
+	if (!on_gpu_thread) {
+		Common::DebugCounters::AddFault(FaultCounter::BufferSyncCalls);
+	}
+	auto run = [this, vaddr, size, is_write] {
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
+			Common::DebugCounters::AddFault(FaultCounter::BufferUnregisteredWrites);
 			return;
 		}
-		auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
+		BufferId id {};
+		{
+			Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::BufferFindNs);
+			id = FindBuffer(vaddr, size);
+		}
+		auto& buffer = m_slot_buffers[id];
 		if (IsRegionGpuModified(vaddr, size)) {
 			const auto start =
 			    std::max(Common::AlignDown(vaddr, DownloadWindowSize), buffer.CpuAddress());
@@ -301,12 +331,20 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}
+		} else {
+			Common::DebugCounters::AddFault(FaultCounter::BufferCpClean);
 		}
 		if (is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 			QueueBdaSync(vaddr, size);
 		}
-	});
+	};
+	if (on_gpu_thread) {
+		run();
+		return;
+	}
+	Common::DebugCounters::ScopedFaultTimer caller_timer(FaultCounter::BufferSyncCallerNs);
+	m_scheduler.Context().GetGpu().SendCommandSync(std::move(run));
 }
 
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMORYTRACKER_H_
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -44,6 +45,9 @@ public:
 			}();
 			if (should_flush) {
 				on_flush();
+			} else {
+				Common::DebugCounters::AddFault(
+				    Common::DebugCounters::FaultCounter::BufferFastWrites);
 			}
 		});
 	}

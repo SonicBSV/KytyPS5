@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
@@ -62,9 +63,15 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
 	// The host reports the faulting byte, not the instruction's access width. Both caches
 	// resolve its page; guessing a width can cross the end of a valid guest mapping.
+	using Common::DebugCounters::FaultCounter;
 	constexpr uint64_t fault_size = 1;
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
+	}
+	if (access == PageFaultAccess::Write) {
+		Common::DebugCounters::AddFault(FaultCounter::WriteFaults);
+	} else {
+		Common::DebugCounters::AddFault(FaultCounter::ReadFaults);
 	}
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
@@ -72,8 +79,14 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	}
 	if (access == PageFaultAccess::Write) {
 		m_buffer_cache.InvalidateMemory(fault_vaddr, fault_size);
-		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
-		m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+		{
+			Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::TexInvalidateNs);
+			m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
+		}
+		{
+			Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::HeapInvalidateNs);
+			m_image_heap.InvalidateMemory(fault_vaddr, fault_size);
+		}
 	} else {
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
 	}
@@ -85,6 +98,9 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	if (tick == 0) {
 		return false;
 	}
+	using Common::DebugCounters::FaultCounter;
+	Common::DebugCounters::AddFault(FaultCounter::WriteBackHits);
+	Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::WriteBackWaitNs);
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);

@@ -18,6 +18,7 @@ void Initialize() {
 
 void Shutdown() {
 	Common::DebugCounters::SetEnabled(false);
+	Common::DebugCounters::SetFaultTraceEnabled(false);
 	g_config.reset();
 }
 
@@ -30,6 +31,7 @@ void Load(const ConfigOptions& cfg) {
 
 	*g_config = cfg;
 	Common::DebugCounters::SetEnabled(cfg.perf_overlay_enabled);
+	Common::DebugCounters::SetFaultTraceEnabled(cfg.gpu_stall_trace_enabled);
 }
 
 uint32_t GetScreenWidth() {

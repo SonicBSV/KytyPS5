@@ -418,6 +418,7 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 
 	for (;;) {
+		report_fault_trace_if_due();
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         should_stop = false;
