@@ -345,6 +345,9 @@ void BufferCache::ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, b
 			    std::min(exact ? Common::AlignUp(vaddr + size, window)
 			                   : std::max(start + window, vaddr + size),
 			             buffer.CpuAddress() + buffer.Size());
+			if (is_write) {
+				Common::DebugCounters::AddFault(FaultCounter::DownloadWriteFlush);
+			}
 			if (DownloadBufferMemory<false>(buffer, start, end - start)) {
 				m_memory_tracker.UnmarkRegionAsGpuModified(start, end - start);
 			}

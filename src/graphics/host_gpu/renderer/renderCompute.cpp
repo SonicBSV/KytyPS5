@@ -252,25 +252,11 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 	bindings.shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
 }
 
-static void BindSharedMemory(
-    RenderContext& context, ShaderComputeInputInfo& input, PreparedBindings& bindings,
-    uint64_t indirect_args = 0, const vk::DispatchIndirectCommand* backed_args = nullptr) {
+static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
+                             PreparedBindings& bindings) {
 	if (input.stage.module->info.bindings.descriptor_counts[
 	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) {
 		return;
-	}
-	if (indirect_args != 0) {
-		Common::DebugCounters::ScopedReadOrigin origin(
-		    Common::DebugCounters::ReadOrigin::IndirectArgs);
-		vk::DispatchIndirectCommand counts {};
-		if (backed_args != nullptr) {
-			counts = *backed_args;
-		} else {
-			LibKernel::Memory::ReadGuestMemory(indirect_args, &counts, sizeof(counts));
-		}
-		input.workgroup_counts[0] = counts.x;
-		input.workgroup_counts[1] = counts.y;
-		input.workgroup_counts[2] = counts.z;
 	}
 	// LDS has no contents to preserve between dispatches. The existing shader hazard
 	// barriers also order other users of this GPU-only utility buffer.
@@ -278,7 +264,9 @@ static void BindSharedMemory(
 	auto& storage = cache.GetUtilityBuffer(MemoryUsage::DeviceLocal);
 	const auto limit = std::min<uint64_t>(storage.Size(),
 	    context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange);
-	uint64_t size = sizeof(uint32_t);
+	// Indirect counts live on the GPU (gl_NumWorkGroups) and may be GPU-authored: bind the
+	// utility buffer's full valid range instead of stalling to size the descriptor on the CPU.
+	uint64_t size = limit;
 	if (std::ranges::find(input.workgroup_counts, 0u) == std::end(input.workgroup_counts)) {
 		size = uint64_t {input.lds_size_dwords} * sizeof(uint32_t);
 		EXIT_IF(size == 0 || size > limit);
@@ -568,7 +556,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		m_context.PrepareBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
-	BindSharedMemory(m_context, input_info, bindings, args_addr, args_backed ? &args : nullptr);
+	BindSharedMemory(m_context, input_info, bindings);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}

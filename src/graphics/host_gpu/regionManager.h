@@ -81,12 +81,12 @@ class RegionManager final {
 public:
 	// Pages rewritten right after this many read-only uploads stay CPU-dirty and writable for a
 	// bounded number of uploads instead of paying a write fault + two mprotects every bind.
-	static constexpr uint8_t kWriteHoldFaults  = 3;
-	static constexpr uint8_t kWriteHoldUploads = 32;
+	static constexpr uint16_t kWriteHoldFaults  = 3;
+	static constexpr uint16_t kWriteHoldUploads = 128;
 
 private:
 	// Below kHoldBit: consecutive fast write faults. Otherwise held, with uploads left in low bits.
-	static constexpr uint8_t kHoldBit = 0x80;
+	static constexpr uint16_t kHoldBit = 0x8000;
 	static_assert(kWriteHoldFaults < kHoldBit && kWriteHoldUploads < kHoldBit);
 
 public:
@@ -258,7 +258,7 @@ private:
 	RegionBits   m_cpu_dirty;
 	RegionBits   m_gpu_dirty;
 	RegionBits   m_write_held;
-	std::array<uint8_t, TRACKER_REGION_PAGES> m_write_state {};
+	std::array<uint16_t, TRACKER_REGION_PAGES> m_write_state {};
 };
 
 } // namespace Libs::Graphics

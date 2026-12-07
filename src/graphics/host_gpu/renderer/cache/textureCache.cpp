@@ -1211,6 +1211,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		// to overlapping image data. Invalidate the buffer before updating its backing.
 		if (desc.type != BindingType::VideoOut) {
 			block.fill(0xff);
+			Common::DebugCounters::ScopedReadOrigin origin(
+			    Common::DebugCounters::ReadOrigin::TexExpand);
 			m_buffer_cache.InvalidateMemory(address, mip.size);
 			for (uint64_t offset = 0; offset < mip.size; offset += block.size()) {
 				const auto size = std::min<uint64_t>(block.size(), mip.size - offset);

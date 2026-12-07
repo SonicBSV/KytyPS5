@@ -90,7 +90,11 @@ enum class FaultCounter {
 	OriginIndirect,
 	OriginImageHeap,
 	OriginTexView,
+	OriginUnmap,
+	OriginHostInvalidate,
+	OriginTexExpand,
 	OriginOther,
+	DownloadWriteFlush,
 	WriteHoldEntered,
 	WriteHoldKept,
 	WriteHoldExpired,
@@ -104,6 +108,9 @@ enum class ReadOrigin : uint8_t {
 	IndirectArgs,
 	ImageHeap,
 	TextureView,
+	Unmap,
+	HostInvalidate,
+	TexExpand,
 	Other,
 };
 
@@ -164,6 +171,9 @@ inline void AddOriginDownload() noexcept {
 		case ReadOrigin::IndirectArgs: counter = FaultCounter::OriginIndirect; break;
 		case ReadOrigin::ImageHeap: counter = FaultCounter::OriginImageHeap; break;
 		case ReadOrigin::TextureView: counter = FaultCounter::OriginTexView; break;
+		case ReadOrigin::Unmap: counter = FaultCounter::OriginUnmap; break;
+		case ReadOrigin::HostInvalidate: counter = FaultCounter::OriginHostInvalidate; break;
+		case ReadOrigin::TexExpand: counter = FaultCounter::OriginTexExpand; break;
 		case ReadOrigin::Other: break;
 	}
 	AddFault(counter);

@@ -123,7 +123,11 @@ bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (!IsMapped(vaddr, size)) {
 		return false;
 	}
-	m_buffer_cache.InvalidateMemory(vaddr, size);
+	{
+		Common::DebugCounters::ScopedReadOrigin origin(
+		    Common::DebugCounters::ReadOrigin::HostInvalidate);
+		m_buffer_cache.InvalidateMemory(vaddr, size);
+	}
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
 	return true;
@@ -160,7 +164,11 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);
 		}
-		m_buffer_cache.InvalidateMemory(vaddr, size);
+		{
+			Common::DebugCounters::ScopedReadOrigin origin(
+			    Common::DebugCounters::ReadOrigin::Unmap);
+			m_buffer_cache.InvalidateMemory(vaddr, size);
+		}
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
 		std::lock_guard lock(m_mapped_ranges_mutex);
