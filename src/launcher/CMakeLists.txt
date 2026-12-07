@@ -186,7 +186,16 @@ elseif(LINUX)
 	if(kyty_qt_plugins_dir)
 		message(STATUS "Qt plugins for launcher deployment: ${kyty_qt_plugins_dir}")
 		set(kyty_qt_plugin_files "")
-		foreach(kyty_qt_plugin platforms tls imageformats xcbglintegrations wayland-shell-integration)
+		# qt.conf restricts plugin lookup to ./plugins: include the Wayland client decoration
+		# (GNOME/Mutter has no server-side decorations) and EGL graphics integration for NVIDIA.
+		foreach(kyty_qt_plugin
+				platforms
+				tls
+				imageformats
+				xcbglintegrations
+				wayland-shell-integration
+				wayland-decoration-client
+				wayland-graphics-integration-client)
 			if(IS_DIRECTORY "${kyty_qt_plugins_dir}/${kyty_qt_plugin}")
 				file(GLOB kyty_qt_plugin_group
 					"${kyty_qt_plugins_dir}/${kyty_qt_plugin}/*.so"

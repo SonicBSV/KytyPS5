@@ -793,17 +793,16 @@ static void WindowCreate(WindowContext& context) {
 	int height = static_cast<int>(context.graphic_ctx.screen_height);
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures. By default
-	// also prefer X11/XWayland: SDL's Wayland path probes libdecor -> GTK -> GIO/GVFS (25 s
-	// D-Bus stalls on KDE), and XWayland is the most tested Vulkan WSI path on NVIDIA.
-	// Explicit SDL_VIDEODRIVER / SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR from the user still win.
-	if (Config::RenderDocEnabled() || std::getenv("SDL_VIDEODRIVER") == nullptr) {
+	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures.
+	if (Config::RenderDocEnabled() && std::getenv("SDL_VIDEODRIVER") == nullptr) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
 	}
-	// KDE/GNOME provide server-side xdg-decoration, so libdecor (and its GTK plugin) is not
-	// needed even when the user explicitly selects Wayland.
-	if (std::getenv("SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR") == nullptr) {
-		SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "0");
+	// Keep native Wayland (Mailbox present mode, no XWayland overhead) without loading
+	// GTK3 -> GIO -> GVFS into the emulator (25 s D-Bus stalls). With GTK disabled SDL runs
+	// libdecor_new on a worker thread, so libdecor uses its Cairo frame plugin instead of
+	// libdecor-gtk and GNOME/Mutter still gets a decorated window. User env still wins.
+	if (std::getenv("SDL_ENABLE_GTK") == nullptr) {
+		SDL_SetHint("SDL_ENABLE_GTK", "0");
 	}
 #endif
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
