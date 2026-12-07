@@ -235,7 +235,7 @@ the `linux-native` preset (separate `_Build/linux-native` directory):
 cmake --preset linux-native
 cmake --build --preset linux-native --parallel
 cmake --install _Build/linux-native
-./_Build/linux-native/install/launcher
+./_Build/linux-native/install/kyty_launcher
 ```
 
 Both presets set `CMAKE_INSTALL_PREFIX` to `_Build/<preset>/install`, so `cmake --install`
