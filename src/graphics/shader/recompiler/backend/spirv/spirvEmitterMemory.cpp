@@ -217,6 +217,41 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	});
 }
 
+void StoreBdaDword(ValueEmitContext& ctx, uint32_t address, uint32_t data, bool coherent = false) {
+	auto&      state = ctx.state;
+	const auto bda   = GetBdaPointer(state, address);
+	const auto present =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
+	// A page that no buffer backs yet drops the store after GetBdaPointer records the fault.
+	EmitIfCondition(state, present, [&]() {
+		auto pointer = state.builder.AllocateId();
+		if (coherent) {
+			const auto block =
+			    state.builder.DecoratedType(spv::OpTypeStruct,
+			                                {{spv::OpMemberDecorate, {0, spv::DecorationOffset, 0}},
+			                                 {spv::OpMemberDecorate, {0, spv::DecorationCoherent}},
+			                                 {spv::OpDecorate, {spv::DecorationBlock}}},
+			                                TypeU32(state));
+			state.builder.AddFunction(
+			    spv::OpConvertUToPtr,
+			    TypePointer(state, spv::StorageClassPhysicalStorageBuffer, block), pointer, bda);
+			const auto base = pointer;
+			pointer         = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpAccessChain, TypePhysicalU32Pointer(state), pointer,
+			                          base, ConstantU32(state, 0));
+		} else {
+			state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer,
+			                          bda);
+		}
+		constexpr uint32_t alignment = sizeof(uint32_t);
+		state.builder.AddFunction(
+		    spv::OpStore, pointer, data,
+		    spv::MemoryAccessAlignedMask |
+		        (coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone),
+		    alignment);
+	});
+}
+
 uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t bits,
                  bool coherent = false) {
 	auto& state = ctx.state;
@@ -1026,6 +1061,35 @@ uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& b
 	return ConstructU32Composite(state, components, values);
 }
 
+void StoreIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
+                         uint32_t composite, uint32_t components, bool coherent) {
+	auto&      state = ctx.state;
+	const auto valid_format =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
+	const auto base = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
+	                         ConstantU64(state, ~uint64_t {3}));
+	for (uint32_t component = 0; component < components; ++component) {
+		EmitIfCondition(
+		    state,
+		    AndCondition(state, valid_format,
+		                 IndirectBufferInBounds(state, buffer, component * 4u,
+		                                        ConstantU32(state, sizeof(uint32_t)), false)),
+		    [&]() {
+			    const auto address = component == 0u
+			                             ? base
+			                             : Binary(state, spv::OpIAdd, TypeU64(state), base,
+			                                      ConstantU64(state, component * sizeof(uint32_t)));
+			    auto       data    = composite;
+			    if (components != 1u) {
+				    data = state.builder.AllocateId();
+				    state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), data,
+				                              composite, component);
+			    }
+			    StoreBdaDword(ctx, address, data, coherent);
+		    });
+	}
+}
+
 uint32_t LoadIndirectTyped(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
                            const IR::MemoryInfo& mem, uint32_t components) {
 	auto& state = ctx.state;
@@ -1209,11 +1273,25 @@ uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t compon
 	    });
 }
 
+std::array<uint32_t, 2> IndirectBufferStoreKey(const IR::MemoryInfo& mem, uint32_t components) {
+	return {components, uint32_t(mem.coherent)};
+}
+
 void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
 	auto& state = ctx.state;
 	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
-		const auto mem = ctx.Memory(inst);
+		const auto mem       = ctx.Memory(inst);
 		const auto composite = ctx.Arg(inst, inst.NumArgs() - 2);
+		if (mem.kind == IR::ResourceKind::IndirectBuffer) {
+			const auto function =
+			    state.indirect_buffer_store_functions.at(IndirectBufferStoreKey(mem, components));
+			const auto                    args = IndirectBufferArgs(ctx, inst);
+			const std::array<uint32_t, 9> call_args {args[0], args[1], args[2], args[3],  args[4],
+			                                         args[5], args[6], args[7], composite};
+			state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state),
+			                          state.builder.AllocateId(), function, call_args);
+			return;
+		}
 		EmitBufferAccess(ctx, inst, mem, 0u, [&](const auto& selected, const auto& resource) {
 			const auto info = Format::GetFormatInfo(
 			    selected.formatted ? BufferFormat(ctx, selected) : Prospero::BufferFormat::kInvalid);
@@ -1397,6 +1475,46 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 			    : memory.formatted ? LoadIndirectFormatted(ctx, buffer, components, memory.coherent)
 			    : LoadIndirectBuffer(ctx, buffer, memory.data_bits, components, memory.coherent);
 			state.builder.AddFunction(spv::OpReturnValue, result);
+			state.builder.AddFunction(spv::OpFunctionEnd);
+		}
+	}
+}
+
+void DefineIndirectBufferStores(ValueEmitContext& ctx) {
+	auto& state = ctx.state;
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			if (IR::BufferAccessOf(inst.GetOpcode()) != IR::BufferAccess::Write) continue;
+			const auto& memory = ctx.Memory(inst);
+			if (memory.kind != IR::ResourceKind::IndirectBuffer ||
+			    !memory.SupportsIndirectBufferStore(inst.GetOpcode()))
+				continue;
+			const auto components  = IR::BufferComponentCount(inst.GetOpcode());
+			auto [entry, inserted] = state.indirect_buffer_store_functions.try_emplace(
+			    IndirectBufferStoreKey(memory, components), 0u);
+			if (!inserted) continue;
+			const auto function = entry->second = state.builder.AllocateId();
+			const auto type                     = TypeU32(state);
+			const auto data_type                = TypeU32Composite(state, components);
+			const auto signature =
+			    state.builder.Type(spv::OpTypeFunction, TypeVoid(state), type, type, type, type,
+			                       type, type, type, type, data_type);
+			const auto name = "store_indirect_buffer_32x" + std::to_string(components) +
+			                  (memory.coherent ? "_coherent" : "");
+			state.builder.AddName(function, name.c_str());
+			state.builder.AddFunction(spv::OpFunction, TypeVoid(state), function,
+			                          spv::FunctionControlMaskNone, signature);
+			std::array<uint32_t, 8> args;
+			for (auto& arg: args) {
+				arg = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpFunctionParameter, type, arg);
+			}
+			const auto data = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpFunctionParameter, data_type, data);
+			EmitLabel(state, state.builder.AllocateId());
+			const auto buffer = PrepareIndirectBuffer(state, args);
+			StoreIndirectBuffer(ctx, buffer, data, components, memory.coherent);
+			state.builder.AddFunction(spv::OpReturn);
 			state.builder.AddFunction(spv::OpFunctionEnd);
 		}
 	}
@@ -1729,7 +1847,8 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();
 	if (mem.kind == IR::ResourceKind::FlatLocal)
 		StoreLocalFlat(ctx, inst);
-	else if (buffer_components > 1u)
+	else if (buffer_components > 1u ||
+	         (buffer_components == 1u && mem.kind == IR::ResourceKind::IndirectBuffer))
 		StoreBuffer(ctx, inst, buffer_components);
 	else if (shared_components > 1u)
 		StoreWideShared(ctx, inst, shared_components);

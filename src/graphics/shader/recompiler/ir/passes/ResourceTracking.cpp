@@ -4268,6 +4268,34 @@ private:
 		}
 	}
 
+	// Only a V# synthesized on the GPU by pointer arithmetic may fall back to a BDA store.
+	// A memory-loaded V# or a user-data V# with unproven fields must be materialized on the
+	// host so ObtainBuffer binds every reachable buffer as written for later CPU readback.
+	static bool CanUseIndirectStore(const Inst& handle) {
+		if (handle.GetOpcode() != ValueOpcode::GetBufferResource || handle.NumArgs() != 4u)
+			return false;
+		const auto records = handle.Arg(2).Resolve();
+		if (records.IsImmediate() && records.GetType() == Type::U32 && records.U32() == 0u)
+			return false;
+		bool computed_base = false;
+		for (size_t i = 0; i < 4u; ++i) {
+			for (const auto node: PhiWeb(handle.Arg(i))) {
+				const auto* inst = node.TryInstruction();
+				if (inst == nullptr) continue;
+				const auto op = inst->GetOpcode();
+				if (BufferAccessOf(op) == BufferAccess::Read ||
+				    AddressOpcodeInfoOf(op).access == AddressAccess::Read ||
+				    SharedAccessOf(op) == SharedAccess::Read) {
+					return false;
+				}
+				if (i == 0 && op != ValueOpcode::GetUserData) {
+					computed_base = true;
+				}
+			}
+		}
+		return computed_base;
+	}
+
 	// Returns the source of the one bound buffer with a fixed V# that a write's Phi web carries
 	// word by word, else UINT32_MAX. The web's other definitions are taken to reach the write only
 	// with EXEC zero, as in a loop-exit undo of an in-loop atomic.
@@ -4479,17 +4507,27 @@ private:
 				source = indirect->source;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
 			               memory.resource * 4u, handle, source)) {
-				if (memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
-				                                                       : ResourceKind::Buffer) &&
-				    memory.SupportsIndirectBufferLoad(op)) {
-					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
-					return;
-				}
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
 				if (source == UINT32_MAX) {
+					const bool indirect_store =
+					    memory.SupportsIndirectBufferStore(op) && CanUseIndirectStore(*handle);
+					if (memory.kind == (op == ValueOpcode::ReadConstBuffer
+					                        ? ResourceKind::ScalarBuffer
+					                        : ResourceKind::Buffer) &&
+					    (memory.SupportsIndirectBufferLoad(op) || indirect_store)) {
+						m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+						// A runtime-built V# writes outside the bound buffer descriptors, just like
+						// an address write: hazard barriers and metadata-clear checks must see it.
+						if (indirect_store) {
+							m_program.has_address_writes = true;
+						}
+						return;
+					}
 					Fail(flags.pc,
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
-					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted DWORD load");
+					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted "
+					     "DWORD "
+					     "load, or a raw DWORD x1/x2/x3/x4 store");
 				}
 			}
 			resource = AddBuffer(source, memory, op, flags.pc);

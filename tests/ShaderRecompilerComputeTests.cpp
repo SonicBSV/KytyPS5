@@ -40938,6 +40938,101 @@ TestCase GlobalLoadRecordsUnbackedPage() {
   return test;
 }
 
+// A V# synthesized in SGPRs from pointer arithmetic through V_READFIRSTLANE (UFC 6 CS
+// 0xb3d552591a582993:0xe7c) cannot be bound on the host and stores through BDA with V# bounds.
+TestCase SynthesizedBufferStoreBda(u32 wave_size) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  TestCase test;
+  test.name = wave_size == 32u ? "SynthesizedBufferStoreBdaWave32"
+                               : "SynthesizedBufferStoreBdaWave64";
+  auto &code = test.code;
+  AppendSMovLiteral(&code, 8, static_cast<u32>(GuestBase));
+  AppendSMovLiteral(&code, 9, static_cast<u32>(GuestBase >> 32u));
+  // v0 is the thread id in x: only lane 0 selects the bound through a divergent
+  // V_CNDMASK_B32, which host specialization cannot fold (UFC 6 0xd7c..0xd98).
+  AppendVMovLiteral(&code, 22, 0xbadbad00u);
+  AppendVMovU32(&code, 27, 16u);
+  AppendVMovU32(&code, 28, 4u);
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 0)); // v_cmp_eq_u32 vcc_lo, 0, v0
+  code.push_back(EncodeVop2(0x01, 23, Vgpr(22), 27));
+  code.push_back(EncodeVop2(0x01, 24, Vgpr(22), 28));
+  code.push_back(EncodeSMovB32(26, InlineU32(0)));
+  const auto loop = static_cast<u32>(code.size());
+  code.push_back(EncodeVop1(0x01, 20, 8)); // v_mov_b32 v20, s8
+  code.push_back(EncodeVop1(0x01, 21, 9)); // v_mov_b32 v21, s9
+  code.push_back(EncodeVop1(0x01, 25, 26)); // v_mov_b32 v25, s26 (loop-carried)
+  code.push_back(EncodeVop2(0x25, 20, Vgpr(25), 20)); // v_add_nc_u32 v20, v25, v20
+  code.push_back(EncodeVop1(0x02, 4, Vgpr(20))); // v_readfirstlane_b32 s4, v20
+  code.push_back(EncodeVop1(0x02, 5, Vgpr(21))); // v_readfirstlane_b32 s5, v21
+  code.push_back(EncodeVop1(0x02, 6, Vgpr(23))); // v_readfirstlane_b32 s6, v23 (16 bytes)
+  AppendSMovLiteral(&code, 7, 0x30016204u); // OOB_SELECT=3, format 22
+
+  auto store_synth = [&](u32 mubuf_op, u32 vdata, u32 offset, bool glc = false) {
+    AppendVMovLiteral(&code, 30, offset);
+    code.push_back(EncodeMubuf0(mubuf_op, 0, false, true, glc));
+    code.push_back(EncodeMubuf1(vdata, 1, 30));
+  };
+  AppendVMovLiteral(&code, 10, 0x11111111u);
+  store_synth(0x1c, 10, 0, true); // coherent DWORD at byte 0
+  AppendVMovLiteral(&code, 11, 0x22222222u);
+  AppendVMovLiteral(&code, 12, 0x33333333u);
+  store_synth(0x1d, 11, 4); // DWORDX2 at bytes 4..11
+  AppendVMovLiteral(&code, 13, 0x44444444u);
+  for (u32 reg = 14; reg < 17; ++reg) AppendVMovLiteral(&code, reg, 0xbad00000u + reg);
+  store_synth(0x1e, 13, 12); // DWORDX4 at byte 12: only component 0 fits
+  AppendVMovLiteral(&code, 17, 0x55555555u);
+  store_synth(0x1c, 17, 16); // past the 16-byte end
+  store_synth(0x1c, 17, 0xfffffffcu); // wrapping offset
+
+  // UFC 6 addressing: OOB_SELECT=0, stride=4, idxen=1, offen=0.
+  AppendSMovLiteral(&code, 5, 4u << 16u);
+  code.push_back(EncodeVop1(0x02, 6, Vgpr(24))); // v_readfirstlane_b32 s6, v24 (4 records)
+  AppendSMovLiteral(&code, 7, 0x00016204u);
+  AppendVMovU32(&code, 30, 2u);
+  AppendVMovLiteral(&code, 18, 0x66666666u);
+  code.push_back(EncodeMubuf0(0x1c, 0, true, false));
+  code.push_back(EncodeMubuf1(18, 1, 30));
+  AppendVMovU32(&code, 30, 4u);
+  AppendVMovLiteral(&code, 19, 0x77777777u);
+  code.push_back(EncodeMubuf0(0x1c, 0, true, false));
+  code.push_back(EncodeMubuf1(19, 1, 30));
+
+  code.push_back(EncodeSop2(0x00, 26, 26, InlineU32(1))); // s_add_u32 s26, s26, 1
+  code.push_back(EncodeSopc(0x0a, 26, InlineU32(1)));     // s_cmp_lt_u32 s26, 1
+  code.push_back(EncodeSopp(0x05, loop - static_cast<u32>(code.size()) - 1u));
+  // Read back the first five dwords of the synthesized target via FLAT.
+  AppendVMovLiteral(&code, 20, static_cast<u32>(GuestBase));
+  AppendVMovLiteral(&code, 21, static_cast<u32>(GuestBase >> 32u));
+  code.push_back(EncodeFlat0(0x0e, 0, 0)); // FLAT_LOAD_DWORDX4 v[0:3], v[20:21]
+  code.push_back(EncodeFlat1(0, 0, 0, 20));
+  code.push_back(EncodeFlat0(0x0c, 4, 16)); // FLAT_LOAD_DWORD v4, v[20:21] offset:16
+  code.push_back(EncodeFlat1(0, 0, 0, 20));
+  for (u32 reg = 0; reg < 5; ++reg) AppendStoreVgpr(&code, reg, reg);
+  AppendEnd(&code);
+
+  test.initial.assign(72, 0xdeadbeefu);
+  test.expected = {0x11111111u, 0x22222222u, 0x66666666u, 0x44444444u, 0xdeadbeefu};
+  test.bda_mappings = {{GuestBase, 64u * sizeof(u32)}};
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_EQ_U32,
+                  O::V_CNDMASK_B32, O::V_READFIRSTLANE_B32, O::BUFFER_STORE_DWORD,
+                  O::BUFFER_STORE_DWORDX2, O::BUFFER_STORE_DWORDX4,
+                  O::S_ADD_U32, O::S_CMP_LT_U32, O::S_CBRANCH_SCC1,
+                  O::FLAT_LOAD_DWORD, O::FLAT_LOAD_DWORDX4, O::S_ENDPGM};
+  test.required_spirv = {"OpCapability PhysicalStorageBufferAddresses",
+                         "store_indirect_buffer_32x1_coherent",
+                         "store_indirect_buffer_32x2",
+                         "store_indirect_buffer_32x4",
+                         "OpConvertUToPtr", "get_bda_pointer"};
+  test.compute_info.threads_num[0] = wave_size;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave_size;
+  test.has_compute_info = true;
+  return test;
+}
+
 TestCase FlatSegmentIgnoresSaddrAndMasksOffsetMsb() {
   using O = ShaderOpcode;
 
@@ -58940,6 +59035,8 @@ int main(int argc, char **argv) {
     for (u32 groups : {1u, 2u}) RunCase(&vulkan, BufferStoreWorkgroupDescriptors(groups));
     CheckFiniteBufferSelection(vulkan);
     CheckIndirectBufferStore(vulkan);
+    RunCase(&vulkan, SynthesizedBufferStoreBda(32));
+    RunCase(&vulkan, SynthesizedBufferStoreBda(64));
     CheckBoundedRecordBufferAccess(vulkan);
     CheckGpuSelectedRecordBufferAccess(vulkan);
     CheckGuardedWaterfallBufferRecords(vulkan);
@@ -59818,6 +59915,8 @@ int main(int argc, char **argv) {
   CheckSigned16ImageStore(vulkan);
   CheckBoundedFormattedBufferCopy(vulkan);
   CheckIndirectBufferStore(vulkan);
+  RunCase(&vulkan, SynthesizedBufferStoreBda(32));
+  RunCase(&vulkan, SynthesizedBufferStoreBda(64));
   CheckBoundedRecordBufferAccess(vulkan);
   CheckGpuSelectedRecordBufferAccess(vulkan);
   CheckGuardedWaterfallBufferRecords(vulkan);

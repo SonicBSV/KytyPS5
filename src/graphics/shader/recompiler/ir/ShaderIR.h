@@ -92,6 +92,12 @@ struct MemoryInfo {
 		       opcode == ValueOpcode::LoadBufferU32x3 || opcode == ValueOpcode::LoadBufferU32x4);
 	}
 
+	[[nodiscard]] bool SupportsIndirectBufferStore(ValueOpcode opcode) const {
+		if (formatted || typed || data_bits != 32u) return false;
+		return opcode == ValueOpcode::StoreBufferU32 || opcode == ValueOpcode::StoreBufferU32x2 ||
+		       opcode == ValueOpcode::StoreBufferU32x3 || opcode == ValueOpcode::StoreBufferU32x4;
+	}
+
 	bool operator==(const MemoryInfo& other) const = default;
 };
 

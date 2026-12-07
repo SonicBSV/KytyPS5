@@ -6329,33 +6329,87 @@ void TestDynamicSrtReadRemainsExplicit() {
 }
 
 void TestWritableDescriptorPhi() {
-  Fixture fixture;
-  auto *left = fixture.block;
-  auto *right = fixture.AddBlock();
-  auto *merge = fixture.AddBlock();
-  left->AddBranch(merge);
-  right->AddBranch(merge);
-  auto &phi = merge->AppendNewInst(ValueOpcode::Phi, {},
-                                   static_cast<uint64_t>(Type::U32));
-  phi.AddPhiOperand(left, Value(1u));
-  phi.AddPhiOperand(right, Value(2u));
-  const auto word3 =
-      fixture.Emit(ValueOpcode::UMin32, {Value(&phi), Value(0x100u)}, 0, merge);
-  const auto handle = fixture.Emit(ValueOpcode::GetBufferResource,
-                                   {Value(0u), Value(0u), Value(0u), word3},
-                                   MemoryFlags{0, 20}, merge);
+  const auto make = [](ValueOpcode opcode) {
+    auto fixture = std::make_unique<Fixture>();
+    auto *left = fixture->block;
+    auto *right = fixture->AddBlock();
+    auto *merge = fixture->AddBlock();
+    left->AddBranch(right);
+    left->AddBranch(merge);
+    right->AddBranch(merge);
+    left->SetCondition(fixture->Emit(
+        ValueOpcode::IEqual32,
+        {fixture->Emit(ValueOpcode::LaneId, {}, 0, left), Value(0u)}, 0, left));
+    auto &phi = merge->AppendNewInst(ValueOpcode::Phi, {},
+                                     static_cast<uint64_t>(Type::U32));
+    phi.AddPhiOperand(left, Value(1u));
+    phi.AddPhiOperand(right, Value(2u));
+    const auto word3 =
+        fixture->Emit(ValueOpcode::UMin32, {Value(&phi), Value(0x100u)}, 0, merge);
+    const auto handle = fixture->Emit(ValueOpcode::GetBufferResource,
+                                      {Value(0u), Value(0u), Value(0u), word3},
+                                      MemoryFlags{0, 20}, merge);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Buffer;
+    if (opcode == ValueOpcode::BufferAtomicIAdd32) {
+      fixture->Emit(opcode,
+                    {handle, Value(0u), Value(0u), Value(1u), Value(0u), Value(true)},
+                    fixture->AddMemory(memory, 20), merge);
+    } else {
+      fixture->Emit(opcode,
+                    {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+                    fixture->AddMemory(memory, 20), merge);
+    }
+    return fixture;
+  };
+
+  for (const auto opcode :
+       {ValueOpcode::BufferAtomicIAdd32, ValueOpcode::StoreBufferU32}) {
+    auto rejected = make(opcode);
+    CheckFatal([&] { rejected->PlanAndTrack(); }, "not a valid runtime value",
+               "control-dependent writable descriptor phi was accepted");
+    Check(!rejected->program.resource_tracking_complete &&
+              rejected->program.info.buffers.empty() &&
+              rejected->program.descriptor_sources.empty(),
+          "control-dependent writable descriptor phi was not rejected transactionally");
+  }
+
+  // A raw DWORD store whose Phi web carries a unique bound buffer still binds to it,
+  // even when its computed base would otherwise qualify for the BDA store fallback.
+  Fixture carried;
+  auto *entry = carried.block;
+  auto *arm = carried.AddBlock();
+  auto *join = carried.AddBlock();
+  entry->AddBranch(arm);
+  entry->AddBranch(join);
+  arm->AddBranch(join);
+  entry->SetCondition(carried.Emit(
+      ValueOpcode::IEqual32,
+      {carried.Emit(ValueOpcode::LaneId, {}, 0, entry), Value(0u)}, 0, entry));
+  std::array<Value, 4> words{
+      carried.Emit(ValueOpcode::IAdd32, {carried.UserData(0), Value(4u)}),
+      carried.UserData(1), carried.UserData(2), carried.UserData(3)};
+  const auto bound_handle = carried.Buffer(words);
   MemoryInfo memory;
   memory.kind = ResourceKind::Buffer;
-  fixture.Emit(ValueOpcode::StoreBufferU32,
-               {handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
-               fixture.AddMemory(memory, 20), merge);
-
-  CheckFatal([&] { fixture.PlanAndTrack(); }, "not a valid runtime value",
-             "control-dependent writable descriptor phi was accepted");
-  Check(!fixture.program.resource_tracking_complete &&
-            fixture.program.info.buffers.empty() &&
-            fixture.program.descriptor_sources.empty(),
-        "control-dependent writable descriptor phi was not rejected transactionally");
+  carried.Emit(ValueOpcode::LoadBufferU32,
+               {bound_handle, Value(0u), Value(0u), Value(0u), Value(true)},
+               carried.AddMemory(memory, 0));
+  const auto other = carried.Emit(
+      ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(7u))}, 0, entry);
+  auto &phi = join->AppendNewInst(ValueOpcode::Phi, {}, uint64_t(Type::U32));
+  phi.AddPhiOperand(arm, words[3]);
+  phi.AddPhiOperand(entry, other);
+  const auto store_handle =
+      carried.Buffer({words[0], words[1], words[2], Value(&phi)}, 20);
+  carried.Emit(ValueOpcode::StoreBufferU32,
+               {store_handle, Value(0u), Value(0u), Value(0u), Value(1u), Value(true)},
+               carried.AddMemory(memory, 20), join);
+  carried.PlanAndTrack();
+  Check(carried.program.memory_info[1].kind == ResourceKind::Buffer &&
+            !carried.program.has_address_writes &&
+            carried.program.info.buffers.size() == 1u,
+        "raw DWORD store phi bypassed its unique carried bound buffer");
 }
 
 void TestBoundedFormattedBufferStore() {
@@ -9634,6 +9688,62 @@ void TestMalformedMemoryKindsRejected() {
 
 } // namespace
 
+void TestSynthesizedBufferStore() {
+  // UFC 6 CS b3d552591a582993 builds a sub-buffer V# in SGPRs from a user-data
+  // pointer plus a runtime-aligned size (pc=0xe7c), so no bound buffer carries it.
+  const auto make_fixture = [](ValueOpcode opcode) {
+    auto fixture = std::make_unique<Fixture>();
+    const auto lane = fixture->Emit(ValueOpcode::LaneId);
+    const auto delta = fixture->Emit(ValueOpcode::IMul32, {lane, Value(32u)});
+    const auto low = fixture->Emit(ValueOpcode::IAdd32, {fixture->UserData(4), delta});
+    const auto high =
+        fixture->Emit(ValueOpcode::BitwiseOr32, {fixture->UserData(5), Value(0x00040000u)});
+    const auto uniform =
+        fixture->Emit(ValueOpcode::ReadFirstLane,
+                      {fixture->Emit(ValueOpcode::IAdd32, {lane, Value(64u)}), Value(true)});
+    const auto records = fixture->Emit(ValueOpcode::ShiftRightLogical32, {uniform, Value(2u)});
+    const auto handle = fixture->Buffer({low, high, records, Value(0x00016204u)}, 0xe7c);
+    MemoryInfo memory;
+    memory.kind = ResourceKind::Buffer;
+    memory.idxen = true;
+    const uint32_t components = BufferComponentCount(opcode);
+    memory.data_dwords = components;
+    Value data = fixture->Emit(ValueOpcode::IAdd32, {lane, Value(0x100u)});
+    if (components == 4u) {
+      data = fixture->Emit(ValueOpcode::CompositeConstructU32x4,
+                           {data, Value(2u), Value(3u), Value(4u)});
+    }
+    const auto flags = fixture->AddMemory(memory, 0xe7c);
+    if (opcode == ValueOpcode::BufferAtomicIAdd32) {
+      fixture->Emit(opcode, {handle, lane, Value(0u), data, Value(0u), Value(true)}, flags);
+    } else {
+      fixture->Emit(opcode, {handle, lane, Value(0u), Value(0u), data, Value(true)}, flags);
+    }
+    return fixture;
+  };
+
+  for (const auto opcode : {ValueOpcode::StoreBufferU32, ValueOpcode::StoreBufferU32x4}) {
+    for (const bool coherent : {false, true}) {
+      auto fixture = make_fixture(opcode);
+      fixture->program.memory_info[0].coherent = coherent;
+      fixture->PlanAndTrack();
+      Check(fixture->program.memory_info[0].kind == ResourceKind::IndirectBuffer &&
+                fixture->program.info.buffers.empty(),
+            "synthesized V# store did not fall back to a runtime indirect buffer");
+      Check(fixture->program.has_address_writes,
+            "synthesized V# store was not accounted as an unbound memory write");
+      CollectShaderInfo(fixture->program, {.compute = &fixture->compute_info});
+      Check(fixture->program.info.uses_dma,
+            "synthesized V# store did not request the BDA page table");
+      ValidateProgram(fixture->program);
+    }
+  }
+
+  auto atomic = make_fixture(ValueOpcode::BufferAtomicIAdd32);
+  CheckFatal([&] { atomic->PlanAndTrack(); }, "not a valid runtime value",
+             "synthesized V# atomic was accepted without a bound descriptor");
+}
+
 int main() {
   try {
     const auto Run = [](const char *name, auto test) {
@@ -9721,6 +9831,7 @@ int main() {
     Run("live shader data collection", TestLiveShaderDataCollection);
     Run("resource limit", TestResourceLimitIsTransactional);
     Run("malformed memory kinds", TestMalformedMemoryKindsRejected);
+    Run("synthesized buffer store", TestSynthesizedBufferStore);
   } catch (const std::exception &exception) {
     std::cerr << "resource tracking test failed: " << exception.what() << '\n';
     return 1;
