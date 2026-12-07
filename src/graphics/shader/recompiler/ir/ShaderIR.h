@@ -714,6 +714,14 @@ struct UniformFillPlan {
 	Value                element_count;
 };
 
+// Trace-only map from a walker guest-load RIP offset back to its IR read (no Inst pointers).
+struct SrtReadSite {
+	uint32_t code_offset = 0;
+	uint32_t pc          = 0;
+	uint32_t mem_index   = 0;
+	uint32_t opcode      = 0;
+};
+
 // Resource analysis retained by the shader cache. It owns immutable descriptor/SRT,
 // condition and fill values without translated blocks, plus reusable evaluation scratch.
 struct ResourcePlan {
@@ -751,6 +759,7 @@ struct ResourcePlan {
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
 	uint32_t                              srt_user_data = 0; // User-data DWORDs the walker reads.
 	uint32_t                              srt_captures  = 0; // Scratch offset of loaded addresses.
+	std::vector<SrtReadSite>              srt_read_sites;    // Fault-trace RIP -> IR read map.
 	// GPU-thread scratch for walker results and material keys.
 	mutable std::vector<uint64_t>           srt_scratch;
 	mutable std::vector<uint32_t>           material_keys;

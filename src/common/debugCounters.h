@@ -103,6 +103,12 @@ enum class FaultCounter {
 	WriteHoldEntered,
 	WriteHoldKept,
 	WriteHoldExpired,
+	DownloadSubmitNs,   // Queue lock + vkQueueSubmit inside a synchronous download
+	DownloadSemaNs,     // MasterSemaphore::Wait after that submit
+	DownloadNextNs,     // BeginNext + WaitPriorityOperations after that wait
+	DownloadAlreadyFree, // Timeline already reached tick right after the submit
+	DownloadTickLag,    // Sum of tick - KnownGpuTick for downloads still behind
+	SchedulerSubmits,   // All CommandScheduler::Submit calls while fault tracing
 	Count
 };
 
@@ -144,6 +150,7 @@ struct DirtyReadInfo {
 	uint64_t                        dirty_end    = 0;
 	uint32_t                        writer_count = 0;
 	std::array<DirtyWriterInfo, 4>  writers {};
+	bool                            sampled      = false;
 };
 inline thread_local DirtyReadInfo t_last_dirty_read {};
 inline std::atomic<uint32_t>      g_srt_samples {0};
@@ -245,9 +252,12 @@ inline void AddDirtyWriter(uint64_t vaddr, uint64_t size, uint64_t tick, char ki
 		return false;
 	}
 	const auto& last = Detail::t_last_dirty_read;
-	if (last.vaddr != vaddr || last.size != size || last.dirty_end <= last.dirty_begin) {
+	if (last.vaddr != vaddr || last.size != size || last.dirty_end <= last.dirty_begin ||
+	    last.sampled) {
 		return false;
 	}
+	// A later clean read of the same (vaddr, size) must not resample this dirty read.
+	Detail::t_last_dirty_read.sampled = true;
 	auto& quota =
 	    origin == ReadOrigin::SrtWalker ? Detail::g_srt_samples : Detail::g_dispatch_samples;
 	constexpr uint32_t kLimit = 6;

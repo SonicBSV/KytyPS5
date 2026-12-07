@@ -236,7 +236,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		}
 		{
 			Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::DownloadWaitNs);
-			m_scheduler.Wait(tick);
+			m_scheduler.Wait(tick, true);
+			Common::DebugCounters::ScopedFaultTimer prio_timer(FaultCounter::DownloadNextNs);
 			m_scheduler.WaitPriorityOperations(tick);
 		}
 		{

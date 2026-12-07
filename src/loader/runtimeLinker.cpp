@@ -672,14 +672,16 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 					               " {}:[0x{:x}+0x{:x}(off=0x{:x})@{} tag=0x{:x}]", w.kind,
 					               w.vaddr, w.size, info->r10 - w.vaddr, w.tick, w.tag);
 				}
+				const auto read_site = Libs::Graphics::ShaderRecompiler::IR::DescribeActiveSrtRead(
+				    info->exception_address);
 				Log::WriteToConsoleAndLog(fmt::format(
 				    "ReadbackSample w: stage={} hash=0x{:016x} addr=0x{:x} val=0x{:08x} "
 				    "dirty=[0x{:x},0x{:x}) ({} KiB off={}) near{}="
-				    "{:08x} {:08x} {:08x} {:08x} writers={}\n",
+				    "{:08x} {:08x} {:08x} {:08x} writers={}{}\n",
 				    id.stage, id.shader_hash, info->r10, value, last.dirty_begin,
 				    last.dirty_end, (last.dirty_end - last.dirty_begin) / 1024,
 				    info->r10 - last.dirty_begin, near_ok ? "" : "(unbacked)", near[0],
-				    near[1], near[2], near[3], writers));
+				    near[1], near[2], near[3], writers, read_site));
 				static std::array<std::atomic<uint64_t>, 32> seen {};
 				if (id.shader_hash != 0) {
 					for (auto& slot: seen) {

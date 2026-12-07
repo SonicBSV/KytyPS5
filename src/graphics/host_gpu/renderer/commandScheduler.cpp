@@ -168,13 +168,37 @@ void CommandScheduler::Finish() {
 	PopPendingOperations();
 }
 
-void CommandScheduler::Wait(uint64_t tick) {
+void CommandScheduler::Wait(uint64_t tick, bool trace_download) {
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
 		CheckActive();
 		// A stream-buffer wrap can wait while a draw is being prepared through a reference to
 		// Current(). The wrapper stays stable while its pooled Vulkan buffer is retired. Deferred
 		// resources are released only at the next GPU operation boundary.
+		if (trace_download && Common::DebugCounters::FaultTraceEnabled()) {
+			using Common::DebugCounters::FaultCounter;
+			uint64_t submitted_tick = 0;
+			{
+				Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::DownloadSubmitNs);
+				submitted_tick = Submit();
+			}
+			EXIT_IF(submitted_tick != tick);
+			m_master.Refresh();
+			if (const auto known = m_master.KnownGpuTick(); known >= tick) {
+				Common::DebugCounters::AddFault(FaultCounter::DownloadAlreadyFree);
+			} else {
+				Common::DebugCounters::AddFault(FaultCounter::DownloadTickLag, tick - known);
+			}
+			{
+				Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::DownloadSemaNs);
+				m_master.Wait(tick);
+			}
+			{
+				Common::DebugCounters::ScopedFaultTimer timer(FaultCounter::DownloadNextNs);
+				BeginNext();
+			}
+			return;
+		}
 		const auto submitted_tick = Submit();
 		EXIT_IF(submitted_tick != tick);
 		m_master.Wait(tick);
@@ -364,6 +388,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
+	Common::DebugCounters::AddFault(Common::DebugCounters::FaultCounter::SchedulerSubmits);
 
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);

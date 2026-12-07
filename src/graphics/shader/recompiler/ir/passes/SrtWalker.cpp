@@ -2,6 +2,7 @@
 
 #include "common/abi.h"
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <fmt/format.h>
@@ -11,6 +12,7 @@
 #include <bit>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <unordered_set>
@@ -378,7 +380,9 @@ private:
 // plus m_bias, r8 capture cursor.
 class WalkerCompiler {
 public:
-	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code), m_memo(1) {}
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code)
+	    : m_plan(plan), m_code(code), m_memo(1),
+	      m_trace_reads(Common::DebugCounters::FaultTraceEnabled()) {}
 
 	void Compile(std::span<const Value> values);
 
@@ -466,7 +470,8 @@ private:
 	Xbyak::Label                                      m_ret;
 	uint32_t m_shader_base = 0, m_reach = 0, m_states = 0, m_states_end = 0, m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
-	bool     m_body = true;
+	bool     m_body        = true;
+	bool     m_trace_reads = false;
 };
 
 void WalkerCompiler::AddOutput(Value value, uint32_t gate) {
@@ -1030,6 +1035,11 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.ja(zero, Near);
 		}
 		// Every guest load is mov eax, [r10] (41 8b 02), which the fault handler completes.
+		if (m_trace_reads) {
+			const auto flags = inst.Flags<MemoryFlags>();
+			m_plan.srt_read_sites.push_back({static_cast<uint32_t>(c.getSize()), flags.pc,
+			                                 flags.index, static_cast<uint32_t>(op)});
+		}
 		c.mov(c.eax, c.dword[c.r10]);
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
@@ -1459,6 +1469,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 } // namespace
 
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
+	plan.srt_read_sites.clear();
 	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
 	WalkerCompiler(plan, *plan.srt_code).Compile(values);
 }
@@ -1584,6 +1595,102 @@ std::string DescribeActiveSrtPlan() {
 		fmt::format_to(std::back_inserter(out), "}}");
 	}
 	fmt::format_to(std::back_inserter(out), "]\n");
+	return out;
+}
+
+std::string DescribeActiveSrtRead(uint64_t rip) {
+	const auto* plan = t_running_plan;
+	if (plan == nullptr || t_running_walker == nullptr) return {};
+	const auto offset = static_cast<uint32_t>(rip - reinterpret_cast<uint64_t>(
+	                                                   t_running_walker->getCode()));
+	const auto found = std::ranges::find_if(plan->srt_read_sites, [&](const auto& site) {
+		return site.code_offset == offset;
+	});
+	if (found == plan->srt_read_sites.end()) return {};
+	const auto& site = *found;
+	const auto  op   = static_cast<ValueOpcode>(site.opcode);
+	const char* name = op == ValueOpcode::LoadBufferU32   ? "LoadBufferU32"
+	                   : op == ValueOpcode::ReadConstBuffer ? "ReadConstBuffer"
+	                   : op == ValueOpcode::LoadAddressU32  ? "LoadAddressU32"
+	                                                        : "other";
+	std::string out = fmt::format(" read={}@0x{:x} mem={}", name, site.pc, site.mem_index);
+	if (site.mem_index < plan->memory_info.size()) {
+		const auto& mem = plan->memory_info[site.mem_index];
+		fmt::format_to(std::back_inserter(out),
+		               "(kind={} res={} off=0x{:x} plan={})", static_cast<uint32_t>(mem.kind),
+		               mem.resource, mem.offset, mem.planning_only ? 1 : 0);
+	}
+	const auto same_read = [&](const Inst* inst) {
+		if (inst == nullptr || static_cast<uint32_t>(inst->GetOpcode()) != site.opcode) {
+			return false;
+		}
+		if (op != ValueOpcode::LoadBufferU32 && op != ValueOpcode::ReadConstBuffer &&
+		    op != ValueOpcode::LoadAddressU32) {
+			return false;
+		}
+		const auto flags = inst->Flags<MemoryFlags>();
+		return flags.pc == site.pc && flags.index == site.mem_index;
+	};
+	std::vector<bool> slot_hit(plan->srt_reads.size(), false);
+	for (uint32_t i = 0; i < plan->srt_reads.size(); ++i) {
+		slot_hit[i] = same_read(plan->srt_reads[i].value.Resolve().TryInstruction());
+	}
+	std::function<bool(Value, uint32_t)> uses = [&](Value value, uint32_t depth) {
+		value = value.Resolve();
+		if (value.IsEmpty() || value.IsImmediate() || depth > 24u) return false;
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr) return false;
+		if (same_read(inst)) return true;
+		if (inst->GetOpcode() == ValueOpcode::ReadConst && inst->NumArgs() == 2u) {
+			const auto slot = inst->Arg(1).Resolve();
+			if (slot.IsImmediate() && slot.GetType() == Type::U32 &&
+			    slot.U32() < slot_hit.size() && slot_hit[slot.U32()]) {
+				return true;
+			}
+		}
+		for (size_t i = 0; i < inst->NumArgs(); ++i) {
+			if (uses(inst->Arg(i), depth + 1u)) return true;
+		}
+		return false;
+	};
+	for (uint32_t i = 0; i < slot_hit.size(); ++i) {
+		if (slot_hit[i]) fmt::format_to(std::back_inserter(out), " flat[{}]", i);
+	}
+	out += " uses=[";
+	bool any = false;
+	const auto mark = [&](std::string_view label) {
+		fmt::format_to(std::back_inserter(out), "{}{}", any ? " " : "", label);
+		any = true;
+	};
+	for (uint32_t s = 0; s < plan->descriptor_sources.size(); ++s) {
+		const auto& src = plan->descriptor_sources[s];
+		for (uint32_t w = 0; w < src.dword_count && w < src.dwords.size(); ++w) {
+			if (!src.dwords[w].IsEmpty() && uses(src.dwords[w], 0)) {
+				mark(fmt::format("s{}.dw{}", s, w));
+			}
+		}
+		if (const auto& ind = src.indirect_descriptor) {
+			if (!ind->key_count.IsEmpty() && uses(ind->key_count, 0)) {
+				mark(fmt::format("s{}.count", s));
+			}
+			if (!ind->selector_first.IsEmpty() && uses(ind->selector_first, 0)) {
+				mark(fmt::format("s{}.first", s));
+			}
+			if (!ind->selector_mask.IsEmpty() && uses(ind->selector_mask, 0)) {
+				mark(fmt::format("s{}.mask", s));
+			}
+		}
+	}
+	const auto& fill = plan->uniform_fill;
+	if (!fill.pattern_size.IsEmpty() && uses(fill.pattern_size, 0)) mark("ufill.words");
+	if (!fill.element_count.IsEmpty() && uses(fill.element_count, 0)) mark("ufill.count");
+	for (uint32_t i = 0; i < fill.values.size(); ++i) {
+		if (!fill.values[i].IsEmpty() && uses(fill.values[i], 0)) {
+			mark(fmt::format("ufill.val{}", i));
+		}
+	}
+	if (!any) out += "?";
+	out += "]";
 	return out;
 }
 
