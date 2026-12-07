@@ -2081,6 +2081,68 @@ void TestNativeStoreCompletion() {
 #endif
 }
 
+void TestLoopStoreCompletion() {
+  using namespace ShaderRecompiler;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.dump_ir = true;
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[1] = compute.threads_num[2] = 1;
+  options.input_info.compute = &compute;
+
+  for (const uint32_t wave_size : {32u, 64u}) {
+    compute.threads_num[0] = compute.wave_size = options.wave_size = wave_size;
+    // PPSA23566 CS 390a035ce6b9b89d:0x4c8..0x500 walks per-lane headers under EXEC and
+    // executes S_WAITCNT_VSCNT null, 0 at 0x4fc on every inner iteration.
+    std::vector<uint32_t> loop_wait = {
+        EncodeVop1(0x01, 10, 129),   // v_mov_b32 v10, 1
+        EncodeVopc(0xd5, 128, 10),   // loop: v_cmpx_ne_u32 exec, 0, v10
+        EncodeSopp(0x08, 0),         // s_cbranch_execz done (patched below)
+        EncodeMubuf0(0x0c, 0, true, true), EncodeMubuf1(11, 0, 10), // buffer_load_dword glc=1
+        EncodeSopp(0x0c, 0x3f70),    // s_waitcnt vmcnt(0)
+        EncodeVop1(0x01, 10, 256 + 11), // v_mov_b32 v10, v11
+        0xbbfd0000u,                 // s_waitcnt_vscnt null, 0
+        EncodeSopp(0x02, -8),        // s_branch loop
+    };
+    const size_t done = loop_wait.size();
+    loop_wait[2] = EncodeSopp(0x08, static_cast<uint32_t>(done - 3u));
+    std::vector<uint32_t> loop_only_code = loop_wait;
+    loop_only_code.push_back(EncodeSopp(0x01)); // done: s_endpgm
+
+    const auto loop_only = RecompileForTest(loop_only_code, options);
+    CheckSpirvBinaryValidates(loop_only.spirv);
+    Check(loop_only.ir_dump.find("StoreCompletion") != std::string::npos,
+          "loop store wait lost its native StoreCompletion");
+    const auto loop_source = DisassembleSpirvBinary(loop_only.spirv);
+    Check(loop_source.find("OpLoopMerge") != std::string::npos,
+          "store wait loop was not structurized as a loop");
+    Check(loop_source.find("OpMemoryBarrier %uint_1 %uint_2120") != std::string::npos,
+          "loop store wait lacks a device acquire-release memory fence");
+    Check(loop_source.find("OpControlBarrier") == std::string::npos,
+          "loop store wait emitted a subgroup execution rendezvous");
+
+    // A drain after loop exit is converged again and must still publish across the subgroup.
+    std::vector<uint32_t> loop_then_publish = loop_wait;
+    loop_then_publish.insert(
+        loop_then_publish.end(),
+        {
+            EncodeVop1(0x01, 1, 129),                              // v_mov_b32 v1, 1
+            EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 0, 0),   // buffer_store_dword
+            0xbbfd0000u,                                           // s_waitcnt_vscnt null, 0
+            EncodeMubuf0(0x32, 4, false, true), EncodeMubuf1(1, 0, 0), // buffer_atomic_add
+            EncodeSopp(0x01),                                      // s_endpgm
+        });
+    const auto mixed = RecompileForTest(loop_then_publish, options);
+    CheckSpirvBinaryValidates(mixed.spirv);
+    const auto mixed_source = DisassembleSpirvBinary(mixed.spirv);
+    const auto fence = mixed_source.find("OpMemoryBarrier %uint_1 %uint_2120");
+    const auto barrier = mixed_source.find("OpControlBarrier %uint_3 %uint_1 %uint_2116");
+    Check(fence != std::string::npos && barrier != std::string::npos && fence < barrier &&
+              barrier < mixed_source.find("OpAtomicIAdd") &&
+              mixed_source.find("OpControlBarrier", barrier + 1) == std::string::npos,
+          "post-loop store wait must keep its single subgroup publication barrier");
+  }
+}
+
 void TestSopkCompareImmediateExtension() {
   using namespace ShaderRecompiler;
   for (uint32_t opcode = 0x03; opcode <= 0x0e; opcode++) {
@@ -13794,6 +13856,7 @@ int main() {
   TestSopkCompareImmediateExtension();
   TestNativeDataCacheInvalidation();
   TestNativeStoreCompletion();
+  TestLoopStoreCompletion();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();

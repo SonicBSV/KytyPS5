@@ -6,6 +6,8 @@
 #include <atomic>
 #include <bit>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
@@ -482,6 +484,153 @@ uint32_t ConvertPositionToClipSpace(EmitterState& state, uint32_t position) {
 	return converted;
 }
 
+bool IsSubgroupUniformCondition(IR::Value value, std::unordered_set<const IR::Inst*>& active) {
+	if (value.IsEmpty()) {
+		return false;
+	}
+	if (value.IsImmediate()) {
+		return true;
+	}
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr) {
+		return false;
+	}
+	using Op = IR::ValueOpcode;
+	switch (inst->GetOpcode()) {
+		case Op::Identity:
+		case Op::LogicalNot: return IsSubgroupUniformCondition(inst->Arg(0), active);
+		case Op::ConditionRef:
+			// Native mask branches lower to a subgroup-wide Any vote; scalar-instruction
+			// conditions are used directly and keep their operand's uniformity.
+			return inst->Flags<CFG::BranchCondition>() != CFG::BranchCondition::ScalarInstruction ||
+			       IsSubgroupUniformCondition(inst->Arg(0), active);
+		case Op::LogicalAnd:
+		case Op::LogicalOr:
+			return IsSubgroupUniformCondition(inst->Arg(0), active) &&
+			       IsSubgroupUniformCondition(inst->Arg(1), active);
+		case Op::Phi: {
+			// Structurizer goto phis combine incoming vote conditions; a back-edge into an
+			// active phi is uniform as long as its non-recursive inputs are.
+			if (!active.insert(inst).second) {
+				return true;
+			}
+			bool uniform = true;
+			for (size_t index = 0; index < inst->NumArgs() && uniform; index++) {
+				uniform = IsSubgroupUniformCondition(inst->Arg(index), active);
+			}
+			active.erase(inst);
+			return uniform;
+		}
+		default: return false;
+	}
+}
+
+void CollectMemoryOnlyStoreCompletionBlocks(EmitterState& state) {
+	state.store_completion_blocks_ready = true;
+	const auto& blocks = state.program.blocks;
+
+	// Iterative Kosaraju SCC: every block on a CFG cycle executes inside a loop, including
+	// loops whose latch has no separate selection merge.
+	std::unordered_set<const IR::Block*> visited;
+	std::vector<const IR::Block*>        order;
+	order.reserve(blocks.size());
+	for (const auto* root: blocks) {
+		if (root == nullptr || !visited.insert(root).second) {
+			continue;
+		}
+		std::vector<std::pair<const IR::Block*, size_t>> stack {{root, 0}};
+		while (!stack.empty()) {
+			auto& [block, next] = stack.back();
+			const auto successors = block->ImmSuccessors();
+			if (next < successors.size()) {
+				const auto* succ = successors[next++];
+				if (succ != nullptr && visited.insert(succ).second) {
+					stack.emplace_back(succ, 0);
+				}
+			} else {
+				order.push_back(block);
+				stack.pop_back();
+			}
+		}
+	}
+
+	std::unordered_map<const IR::Block*, uint32_t> component;
+	std::vector<uint32_t>                           component_sizes;
+	for (auto it = order.rbegin(); it != order.rend(); ++it) {
+		const auto* root = *it;
+		if (component.contains(root)) {
+			continue;
+		}
+		const auto id   = static_cast<uint32_t>(component_sizes.size());
+		uint32_t   size = 0;
+		component.emplace(root, id);
+		std::vector<const IR::Block*> stack {root};
+		while (!stack.empty()) {
+			const auto* block = stack.back();
+			stack.pop_back();
+			size++;
+			for (const auto* succ: block->ImmSuccessors()) {
+				if (succ == block) {
+					state.store_completion_memory_only_blocks.insert(block);
+				}
+			}
+			for (const auto* pred: block->ImmPredecessors()) {
+				if (pred != nullptr && component.emplace(pred, id).second) {
+					stack.push_back(pred);
+				}
+			}
+		}
+		component_sizes.push_back(size);
+	}
+	for (const auto* block: blocks) {
+		const auto found = component.find(block);
+		if (found != component.end() && component_sizes[found->second] > 1) {
+			state.store_completion_memory_only_blocks.insert(block);
+		}
+	}
+
+	// Acyclic regions split by a per-lane condition reconverge at their selection merge.
+	for (const auto* header: blocks) {
+		const auto& term  = header->terminator;
+		const auto* merge = term.merge_block;
+		if (term.kind != CFG::TerminatorKind::ConditionalBranch || merge == nullptr) {
+			continue;
+		}
+		std::unordered_set<const IR::Inst*> active;
+		if (IsSubgroupUniformCondition(header->Condition(), active)) {
+			continue;
+		}
+		std::unordered_set<const IR::Block*> seen {header};
+		std::vector<const IR::Block*>        stack {header};
+		while (!stack.empty()) {
+			const auto* block = stack.back();
+			stack.pop_back();
+			if (block != merge) {
+				state.store_completion_memory_only_blocks.insert(block);
+			}
+			for (const auto* succ: block->ImmSuccessors()) {
+				if (succ != nullptr && succ != merge && seen.insert(succ).second) {
+					stack.push_back(succ);
+				}
+			}
+		}
+	}
+}
+
+bool StoreCompletionNeedsMemoryOnly(EmitterState& state) {
+	// Every dispatcher block runs inside the per-invocation next-pc loop and switch.
+	if (state.program.dispatcher_fallback) {
+		return true;
+	}
+	if (state.current_block == nullptr) {
+		return false;
+	}
+	if (!state.store_completion_blocks_ready) {
+		CollectMemoryOnlyStoreCompletionBlocks(state);
+	}
+	return state.store_completion_memory_only_blocks.contains(state.current_block);
+}
+
 } // namespace
 uint32_t EmitWqmU64(EmitterState& state, uint32_t value) {
 	const auto shifted_one = state.builder.AllocateId();
@@ -690,11 +839,18 @@ uint32_t EmitIdentity(ValueEmitContext&, uint32_t value) {
 void EmitVoid(ValueEmitContext&) {}
 
 void EmitStoreCompletion(EmitterState& state) {
-	state.builder.AddFunction(
-	    spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
-	    ConstantU32(state, spv::ScopeDevice),
-	    ConstantU32(state, spv::MemorySemanticsReleaseMask | spv::MemorySemanticsUniformMemoryMask |
-	                          spv::MemorySemanticsImageMemoryMask));
+	const auto memory = spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask;
+	if (StoreCompletionNeedsMemoryOnly(state)) {
+		// S_WAITCNT_VSCNT only drains the calling thread's vector stores. Loop and non-uniform
+		// drains order memory without an execution rendezvous that can deadlock divergent lanes.
+		state.builder.AddFunction(
+		    spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice),
+		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
+		return;
+	}
+	state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeSubgroup),
+	                          ConstantU32(state, spv::ScopeDevice),
+	                          ConstantU32(state, spv::MemorySemanticsReleaseMask | memory));
 }
 
 void EmitDataCacheInvalidate(EmitterState& state) {

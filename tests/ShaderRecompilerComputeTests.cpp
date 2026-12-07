@@ -42971,6 +42971,60 @@ TestCase BufferWorkgroupPublication(u32 wave_size, bool dlc_only = false,
   return test;
 }
 
+TestCase LoopStoreCompletionDrain(u32 wave_size) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = wave_size == 64 ? "Wave64LoopStoreCompletionDrain"
+                              : "Wave32LoopStoreCompletionDrain";
+  auto &code = test.code;
+  // Each lane walks (lane & 3) + 1 headers under EXEC, draining stores on every iteration
+  // like PPSA23566 CS 390a035ce6b9b89d:0x4c8..0x500, then reads its own slot back.
+  code.push_back(EncodeVop2(0x1b, 6, InlineU32(3), 0)); // v_and_b32 v6, 3, v0
+  code.push_back(EncodeVop2(0x25, 6, InlineU32(1), 6)); // v_add_nc_u32 v6, 1, v6
+  AppendVMovU32(&code, 5, 0);                           // v5 = sum
+  code.push_back(EncodeVop2(0x1a, 7, InlineU32(2), 0)); // v7 = lane byte offset
+  const auto loop = code.size();
+  code.push_back(EncodeVopc(0xd5, InlineU32(0), 6));    // loop: v_cmpx_ne_u32 exec, 0, v6
+  const auto execz = code.size();
+  code.push_back(0);                                    // s_cbranch_execz done
+  AppendBufferStoreDword(&code, 6, 7);                  // scratch[lane] = remaining
+  code.push_back(0xbbfd0000u);                          // s_waitcnt_vscnt null, 0
+  code.push_back(EncodeMubuf0(0x0c, 0, false, true, true));
+  code.push_back(EncodeMubuf1(8, 12, 7));               // buffer_load_dword v8, v7, s[12:15] glc
+  code.push_back(EncodeSopp(0x0c, 0x3f70));             // s_waitcnt vmcnt(0)
+  code.push_back(EncodeVop2(0x25, 5, Vgpr(8), 5));      // v_add_nc_u32 v5, v8, v5
+  code.push_back(EncodeVop2(0x25, 6, 193u, 6));         // v_add_nc_u32 v6, -1, v6
+  const auto back = code.size();
+  code.push_back(EncodeSopp(0x02, static_cast<u32>(loop) - static_cast<u32>(back) - 1u));
+  const auto done = code.size();
+  code[execz] = EncodeSopp(0x08, static_cast<u32>(done) - static_cast<u32>(execz) - 1u);
+  code.push_back(EncodeSop1(0x04, 126, 193u));          // done: s_mov_b64 exec, -1
+  AppendStoreVgprAtLaneDwordOffset(&code, 5, 0, wave_size);
+  AppendEnd(&code);
+
+  test.initial.assign(wave_size * 2u, 0);
+  for (u32 lane = 0; lane < wave_size; ++lane) {
+    test.expected.push_back(1u);
+  }
+  for (u32 lane = 0; lane < wave_size; ++lane) {
+    const u32 trips = (lane & 3u) + 1u;
+    test.expected.push_back(trips * (trips + 1u) / 2u);
+  }
+  test.opcodes = {O::V_AND_B32, O::V_ADD_NC_U32, O::V_MOV_B32, O::V_LSHLREV_B32,
+                  O::V_CMPX_NE_U32, O::S_CBRANCH_EXECZ, O::BUFFER_STORE_DWORD,
+                  O::S_WAITCNT_VSCNT, O::BUFFER_LOAD_DWORD, O::S_WAITCNT, O::S_BRANCH,
+                  O::S_MOV_B64, O::S_ENDPGM};
+  test.required_spirv = {"OpLoopMerge", "OpMemoryBarrier %uint_1 %uint_2120"};
+  test.forbidden_spirv = {"OpControlBarrier"};
+  test.compute_info.threads_num[0] = wave_size;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave_size;
+  test.has_compute_info = true;
+  return test;
+}
+
 TestCase BufferAtomicVariants() {
   using O = ShaderOpcode;
 
@@ -50697,6 +50751,8 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(BufferWorkgroupPublication(32, true));
   cases.push_back(BufferWorkgroupPublication(32, false, true));
   cases.push_back(BufferWorkgroupPublication(64, false, true));
+  cases.push_back(LoopStoreCompletionDrain(32));
+  cases.push_back(LoopStoreCompletionDrain(64));
 
   AddCase(IntegerAddSubMul);
   AddCase(BitwiseOps);
@@ -59309,6 +59365,8 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, BufferWorkgroupPublication(32, true));
     RunCase(&vulkan, BufferWorkgroupPublication(32, false, true));
     RunCase(&vulkan, BufferWorkgroupPublication(64, false, true));
+    RunCase(&vulkan, LoopStoreCompletionDrain(32));
+    RunCase(&vulkan, LoopStoreCompletionDrain(64));
     RunCase(&vulkan, BufferAtomicVariants());
     return 0;
   }
