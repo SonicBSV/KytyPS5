@@ -391,7 +391,8 @@ void BufferCache::ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, b
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 			QueueBdaSync(vaddr, size);
 		}
-		if (fault_sample.site.vaddr != 0) {
+		if (fault_sample.site.vaddr != 0 &&
+		    fault_sample.last.dirty_end > fault_sample.last.dirty_begin) {
 			// Raw backing peek only: diagnostics must never trigger a second readback.
 			const auto near_addr = vaddr & ~uint64_t {15};
 			fault_sample.near_ok = LibKernel::Memory::TryReadBacking(

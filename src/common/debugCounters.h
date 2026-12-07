@@ -413,7 +413,9 @@ inline void AddDirtyWriter(uint64_t vaddr, uint64_t size, uint64_t tick, char ki
 
 // Lock-free POD handoff out of the access-violation path; symbolization runs outside it.
 inline void PublishFaultReadSample(Detail::FaultReadSample sample) noexcept {
-	if (!FaultTraceEnabled() || sample.site.vaddr == 0) {
+	// Only real GPU-dirty readbacks consume the quota; CPU-clean write faults never wait here.
+	if (!FaultTraceEnabled() || sample.site.vaddr == 0 ||
+	    sample.last.dirty_end <= sample.last.dirty_begin) {
 		return;
 	}
 	constexpr uint32_t kLimit = 6;
