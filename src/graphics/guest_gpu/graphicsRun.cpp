@@ -932,8 +932,8 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 			for (uint32_t i = 0; i < last.writer_count; ++i) {
 				const auto& w = last.writers[i];
 				fmt::format_to(std::back_inserter(writers),
-				               " [0x{:x}+0x{:x}(off=0x{:x})@{}]", w.vaddr, w.size,
-				               args_addr - w.vaddr, w.tick);
+				               " {}:[0x{:x}+0x{:x}(off=0x{:x})@{} tag=0x{:x}]", w.kind,
+				               w.vaddr, w.size, args_addr - w.vaddr, w.tick, w.tag);
 			}
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "ReadbackSample d: addr=0x{:x} dims={}x{}x{} dirty=[0x{:x},0x{:x}) "

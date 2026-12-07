@@ -545,7 +545,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t size,
                                                        bool is_written, bool is_texel_buffer,
-                                                       BufferId id) {
+                                                       BufferId id, BufferWriteBindTag trace) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
 
 	if (!is_written && size <= CACHING_PAGESIZE &&
@@ -583,7 +583,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (is_written) {
 		if (Common::DebugCounters::FaultTraceEnabled()) {
 			m_write_bind_traces[m_write_bind_cursor++ % WRITE_BIND_TRACE_COUNT] = {
-			    vaddr, size, m_scheduler.CurrentTick()};
+			    vaddr, size, m_scheduler.CurrentTick(), trace.tag, trace.kind};
 		}
 		m_gpu_modified_ranges.Add(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
@@ -595,23 +595,47 @@ void BufferCache::RecordWriteBindTraces(uint64_t vaddr) const noexcept {
 	if (!Common::DebugCounters::FaultTraceEnabled()) {
 		return;
 	}
+	// One bind per draw window can be hundreds of buffers back; keep the latest two distinct
+	// ranges plus the narrowest and widest covering binds across the ring.
 	std::array<WriteBindTrace, 4> picked {};
-	uint32_t                      count = 0;
-	for (uint32_t back = 0; back < WRITE_BIND_TRACE_COUNT && count < picked.size(); ++back) {
+	uint32_t                      count   = 0;
+	bool                          narrow  = false;
+	bool                          wide    = false;
+	WriteBindTrace                narrowest {};
+	WriteBindTrace                widest {};
+	const auto same_range = [](const auto& a, const auto& b) {
+		return a.size != 0 && a.vaddr == b.vaddr && a.size == b.size;
+	};
+	for (uint32_t back = 0; back < WRITE_BIND_TRACE_COUNT; ++back) {
 		const auto& rec =
 		    m_write_bind_traces[(m_write_bind_cursor - 1u - back) % WRITE_BIND_TRACE_COUNT];
 		if (rec.size == 0 || vaddr < rec.vaddr || vaddr - rec.vaddr >= rec.size) {
 			continue;
 		}
-		const auto duplicate = std::ranges::any_of(
-		    std::span(picked).first(count),
-		    [&](const auto& item) { return item.vaddr == rec.vaddr && item.size == rec.size; });
-		if (!duplicate) {
+		if (count < 2 && (count == 0 || !same_range(picked[0], rec))) {
 			picked[count++] = rec;
+		}
+		if (!narrow || rec.size < narrowest.size) {
+			narrow    = true;
+			narrowest = rec;
+		}
+		if (!wide || rec.size > widest.size) {
+			wide   = true;
+			widest = rec;
+		}
+	}
+	for (const auto* extra: {&narrowest, &widest}) {
+		if (count >= picked.size()) break;
+		const bool seen = std::ranges::any_of(std::span(picked).first(count), [&](const auto& p) {
+			return same_range(p, *extra);
+		});
+		if ((extra == &narrowest ? narrow : wide) && !seen) {
+			picked[count++] = *extra;
 		}
 	}
 	for (uint32_t i = 0; i < count; ++i) {
-		Common::DebugCounters::AddDirtyWriter(picked[i].vaddr, picked[i].size, picked[i].tick);
+		Common::DebugCounters::AddDirtyWriter(picked[i].vaddr, picked[i].size, picked[i].tick,
+		                                      picked[i].kind, picked[i].tag);
 	}
 }
 
@@ -661,7 +685,8 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	}
 
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
-	auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+	auto [dst, dst_offset] =
+	    ObtainBuffer(vaddr, size, true, true, {}, {'F', static_cast<uint64_t>(value)});
 	dst->Fill(dst_offset, size, value);
 }
 
@@ -699,8 +724,10 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	const auto dst_id      = dst_memory ? FindBuffer(dst_vaddr, size) : BufferId {};
 	auto [src, src_offset] = src_memory ? ObtainBuffer(src_vaddr, size, false, true, src_id)
 	                                    : std::pair {&m_gds_buffer, src_vaddr};
-	auto [dst, dst_offset] = dst_memory ? ObtainBuffer(dst_vaddr, size, true, true, dst_id)
-	                                    : std::pair {&m_gds_buffer, dst_vaddr};
+	auto [dst, dst_offset] =
+	    dst_memory ? ObtainBuffer(dst_vaddr, size, true, true, dst_id,
+	                              {'C', src_memory ? src_vaddr : 0})
+	               : std::pair {&m_gds_buffer, dst_vaddr};
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
 }
 

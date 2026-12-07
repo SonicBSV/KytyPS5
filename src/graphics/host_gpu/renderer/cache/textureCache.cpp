@@ -762,8 +762,8 @@ bool Publish(TextureCache& cache, Image& image) {
 		return false;
 	}
 	// ObtainBuffer preserves padding and records ownership before the GPU-only transfer.
-	auto [buffer, offset] =
-	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
+	auto [buffer, offset] = cache.m_buffer_cache.ObtainBuffer(
+	    image.info.data.address, image.info.data.size, true, false, {}, {'I', 0});
 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
 	image.ClearGpuModified();
 	image.MarkBufferModified();
@@ -1131,8 +1131,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
 				InitializeImage(id);
 				const bool expand = desc.type != BindingType::VideoOut;
-				const auto [buffer, offset] =
-				    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
+				const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(
+				    viewed.address, viewed.size, expand, false, {}, {'T', 0});
 				const auto predicates = m_tiler.CheckColorClear(
 				    {buffer->Handle(), offset, viewed.size}, slice_size, count, keys, expand);
 				for (uint32_t slice = 0; slice < count && expand; slice++) {

@@ -27,6 +27,12 @@ class TextureCache;
 using BufferId = Common::SlotId;
 inline constexpr BufferId NULL_BUFFER_ID {0};
 
+// Trace-only writer attribution: 'S' shader hash, 'F' fill dword, 'C' copy source, 'I'/'T' image.
+struct BufferWriteBindTag {
+	char     kind = 'U';
+	uint64_t tag  = 0;
+};
+
 class BufferCache {
 public:
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
@@ -63,10 +69,9 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
-	                                                        bool     is_written,
-	                                                        bool     is_texel_buffer = false,
-	                                                        BufferId id              = {});
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(
+	    uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer = false,
+	    BufferId id = {}, BufferWriteBindTag trace = BufferWriteBindTag());
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -135,8 +140,10 @@ private:
 		uint64_t vaddr = 0;
 		uint64_t size  = 0;
 		uint64_t tick  = 0;
+		uint64_t tag   = 0;
+		char     kind  = 'U';
 	};
-	static constexpr uint32_t WRITE_BIND_TRACE_COUNT = 128;
+	static constexpr uint32_t WRITE_BIND_TRACE_COUNT = 1024;
 
 	using PageTable = MultiLevelPageTable<BufferId, CACHING_PAGEBITS, 44, 20>;
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));

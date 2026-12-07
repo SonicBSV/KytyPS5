@@ -134,6 +134,8 @@ struct DirtyWriterInfo {
 	uint64_t vaddr = 0;
 	uint64_t size  = 0;
 	uint64_t tick  = 0;
+	uint64_t tag   = 0;
+	char     kind  = 'U';
 };
 struct DirtyReadInfo {
 	uint64_t                        vaddr        = 0;
@@ -216,7 +218,8 @@ inline void RecordDirtyRead(uint64_t vaddr, uint64_t size, uint64_t begin, uint6
 }
 
 // Appends a covering GPU-write bind after RecordDirtyRead for the same exact read.
-inline void AddDirtyWriter(uint64_t vaddr, uint64_t size, uint64_t tick) noexcept {
+inline void AddDirtyWriter(uint64_t vaddr, uint64_t size, uint64_t tick, char kind = 'U',
+                           uint64_t tag = 0) noexcept {
 	if (!FaultTraceEnabled()) {
 		return;
 	}
@@ -224,7 +227,7 @@ inline void AddDirtyWriter(uint64_t vaddr, uint64_t size, uint64_t tick) noexcep
 	if (info.vaddr == 0 || info.writer_count >= info.writers.size()) {
 		return;
 	}
-	info.writers[info.writer_count++] = {vaddr, size, tick};
+	info.writers[info.writer_count++] = {vaddr, size, tick, tag, kind};
 }
 
 [[nodiscard]] inline Detail::DirtyReadInfo LastDirtyRead() noexcept {

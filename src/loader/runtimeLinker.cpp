@@ -669,8 +669,8 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				for (uint32_t i = 0; i < last.writer_count; ++i) {
 					const auto& w = last.writers[i];
 					fmt::format_to(std::back_inserter(writers),
-					               " [0x{:x}+0x{:x}(off=0x{:x})@{}]", w.vaddr, w.size,
-					               info->r10 - w.vaddr, w.tick);
+					               " {}:[0x{:x}+0x{:x}(off=0x{:x})@{} tag=0x{:x}]", w.kind,
+					               w.vaddr, w.size, info->r10 - w.vaddr, w.tick, w.tag);
 				}
 				Log::WriteToConsoleAndLog(fmt::format(
 				    "ReadbackSample w: stage={} hash=0x{:016x} addr=0x{:x} val=0x{:08x} "
@@ -680,12 +680,20 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 				    last.dirty_end, (last.dirty_end - last.dirty_begin) / 1024,
 				    info->r10 - last.dirty_begin, near_ok ? "" : "(unbacked)", near[0],
 				    near[1], near[2], near[3], writers));
-				static std::array<std::atomic<uint64_t>, 16> seen {};
-				auto& slot = seen[(id.shader_hash >> 4u) % seen.size()];
-				if (slot.exchange(id.shader_hash, std::memory_order_relaxed) !=
-				    id.shader_hash) {
-					Log::WriteToConsoleAndLog(
-					    Libs::Graphics::ShaderRecompiler::IR::DescribeActiveSrtPlan());
+				static std::array<std::atomic<uint64_t>, 32> seen {};
+				if (id.shader_hash != 0) {
+					for (auto& slot: seen) {
+						auto cur = slot.load(std::memory_order_relaxed);
+						if (cur == id.shader_hash) break;
+						uint64_t expected = 0;
+						if (cur == 0 &&
+						    slot.compare_exchange_strong(expected, id.shader_hash,
+						                                 std::memory_order_relaxed)) {
+							Log::WriteToConsoleAndLog(
+							    Libs::Graphics::ShaderRecompiler::IR::DescribeActiveSrtPlan());
+							break;
+						}
+					}
 				}
 			}
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
