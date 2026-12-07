@@ -270,6 +270,22 @@ bool ReadCpFenceBacking(RenderContext& context, uint64_t addr, void* out, uint32
 	return LibKernel::Memory::TryReadBufferBacking(addr, out, size);
 }
 
+std::span<const uint32_t> ReadIndirectRegisterPairs(IndirectRegReadBuffer& storage,
+                                                    uint64_t addr, uint32_t pair_count) {
+	const auto word_count = static_cast<size_t>(pair_count) * 2u;
+	auto*      dst        = storage.inline_words.data();
+	if (word_count <= storage.inline_words.size()) {
+		storage.words = std::span(storage.inline_words).first(word_count);
+	} else {
+		storage.heap_words.resize(word_count);
+		storage.words = storage.heap_words;
+		dst           = storage.heap_words.data();
+	}
+	Common::DebugCounters::ScopedReadOrigin origin(Common::DebugCounters::ReadOrigin::Other);
+	LibKernel::Memory::ReadGuestMemory(addr, dst, word_count * sizeof(uint32_t));
+	return storage.words;
+}
+
 template <typename T>
 void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op) {
 	EXIT_IF(addr == nullptr);

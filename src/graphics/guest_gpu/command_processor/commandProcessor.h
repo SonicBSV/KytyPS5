@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -29,6 +30,17 @@ template <typename T>
 	}
 	return value;
 }
+
+// One bulk ReadGuestMemory per indirect {offset, value} table: false sharing beside GPU-dirty
+// bytes reads the current backing without a fault, and a real overlap downloads in one slice.
+struct IndirectRegReadBuffer {
+	std::array<uint32_t, 64>  inline_words {};
+	std::vector<uint32_t>     heap_words;
+	std::span<const uint32_t> words {};
+};
+
+[[nodiscard]] std::span<const uint32_t> ReadIndirectRegisterPairs(
+    IndirectRegReadBuffer& storage, uint64_t addr, uint32_t pair_count);
 
 enum class Pm4ProcessResult { Complete, Blocked };
 
