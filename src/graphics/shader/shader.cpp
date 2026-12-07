@@ -3,6 +3,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -166,6 +167,8 @@ static void ShaderApplyAttribSemantics(ShaderVertexInputInfo&          info,
                                        std::span<const ShaderSemantic> input_semantics,
                                        uint64_t attrib_address, uint64_t buffer_address) {
 	KYTY_PROFILER_FUNCTION();
+	Common::DebugCounters::ScopedReadOrigin read_origin(
+	    Common::DebugCounters::ReadOrigin::VertexInput);
 
 	const bool debug_dump = Config::GraphicsDebugDumpEnabled();
 

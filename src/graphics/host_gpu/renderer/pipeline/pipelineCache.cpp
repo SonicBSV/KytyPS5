@@ -119,6 +119,8 @@ int64_t ElapsedMs(std::chrono::steady_clock::time_point begin) {
 }
 
 bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) {
+	Common::DebugCounters::ScopedReadOrigin origin(
+	    Common::DebugCounters::ReadOrigin::Specialization);
 	// Scalar and unformatted buffer dependencies use the same backing as native raw loads.
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
 	return !values.empty() &&

@@ -81,15 +81,36 @@ enum class FaultCounter {
 	HeapInvalidateNs,
 	PageProtectCalls,
 	PageProtectNs,
+	BufferGpuThreadCalls,
+	UploadRewatchRanges, // Read-only GPU upload clears CPU-dirty and re-arms write watch
+	UploadRewatchBytes,
+	OriginFault,
+	OriginSpec,
+	OriginVertex,
+	OriginIndirect,
+	OriginImageHeap,
+	OriginTexView,
+	OriginOther,
 	Count
+};
+
+enum class ReadOrigin : uint8_t {
+	Fault,
+	Specialization,
+	VertexInput,
+	IndirectArgs,
+	ImageHeap,
+	TextureView,
+	Other,
 };
 
 namespace Detail {
 inline std::atomic<bool>     g_enabled {false};
 inline std::atomic<uint64_t> g_counters[static_cast<int>(Counter::Count)] {};
 inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
-inline std::atomic<bool>     g_fault_enabled {false};
-inline std::atomic<uint64_t> g_fault_counters[static_cast<int>(FaultCounter::Count)] {};
+inline std::atomic<bool>       g_fault_enabled {false};
+inline std::atomic<uint64_t>   g_fault_counters[static_cast<int>(FaultCounter::Count)] {};
+inline thread_local ReadOrigin t_read_origin = ReadOrigin::Other;
 } // namespace Detail
 
 [[nodiscard]] inline bool FaultTraceEnabled() noexcept {
@@ -105,6 +126,44 @@ inline void AddFault(FaultCounter counter, uint64_t value = 1) noexcept {
 		return;
 	}
 	Detail::g_fault_counters[static_cast<int>(counter)].fetch_add(value, std::memory_order_relaxed);
+}
+
+class ScopedReadOrigin final {
+public:
+	explicit ScopedReadOrigin(ReadOrigin origin) noexcept
+	    : m_traced(FaultTraceEnabled()), m_previous(Detail::t_read_origin) {
+		if (m_traced) {
+			Detail::t_read_origin = origin;
+		}
+	}
+	~ScopedReadOrigin() noexcept {
+		if (m_traced) {
+			Detail::t_read_origin = m_previous;
+		}
+	}
+	ScopedReadOrigin(const ScopedReadOrigin&)            = delete;
+	ScopedReadOrigin& operator=(const ScopedReadOrigin&) = delete;
+
+private:
+	bool       m_traced;
+	ReadOrigin m_previous;
+};
+
+inline void AddOriginDownload() noexcept {
+	if (!FaultTraceEnabled()) {
+		return;
+	}
+	FaultCounter counter = FaultCounter::OriginOther;
+	switch (Detail::t_read_origin) {
+		case ReadOrigin::Fault: counter = FaultCounter::OriginFault; break;
+		case ReadOrigin::Specialization: counter = FaultCounter::OriginSpec; break;
+		case ReadOrigin::VertexInput: counter = FaultCounter::OriginVertex; break;
+		case ReadOrigin::IndirectArgs: counter = FaultCounter::OriginIndirect; break;
+		case ReadOrigin::ImageHeap: counter = FaultCounter::OriginImageHeap; break;
+		case ReadOrigin::TextureView: counter = FaultCounter::OriginTexView; break;
+		case ReadOrigin::Other: break;
+	}
+	AddFault(counter);
 }
 
 // Drains the interval totals for the GPU thread's periodic report.

@@ -171,6 +171,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	using Common::DebugCounters::FaultCounter;
 	if constexpr (!async) {
 		Common::DebugCounters::AddFault(FaultCounter::DownloadCalls);
+		Common::DebugCounters::AddOriginDownload();
 	}
 	if (copies.empty()) {
 		if constexpr (!async) {
@@ -311,8 +312,13 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	const bool on_gpu_thread = GuestGpu::IsGpuThread();
 	if (!on_gpu_thread) {
 		Common::DebugCounters::AddFault(FaultCounter::BufferSyncCalls);
+	} else {
+		Common::DebugCounters::AddFault(FaultCounter::BufferGpuThreadCalls);
 	}
-	auto run = [this, vaddr, size, is_write] {
+	auto run = [this, vaddr, size, is_write, on_gpu_thread] {
+		Common::DebugCounters::ScopedReadOrigin origin(
+		    on_gpu_thread ? Common::DebugCounters::Detail::t_read_origin
+		                  : Common::DebugCounters::ReadOrigin::Fault);
 		if (is_write && !IsRegionRegistered(vaddr, size)) {
 			Common::DebugCounters::AddFault(FaultCounter::BufferUnregisteredWrites);
 			return;

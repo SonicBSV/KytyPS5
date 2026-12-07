@@ -44,21 +44,29 @@ void report_fault_trace_if_due() {
 	}
 	const auto get = [&](FaultCounter c) { return v[static_cast<size_t>(c)]; };
 	const auto ms  = [&](FaultCounter c) { return static_cast<double>(get(c)) / 1'000'000.0; };
-	const auto mib = static_cast<double>(get(FaultCounter::DownloadBytes)) / (1024.0 * 1024.0);
+	constexpr double kMiB = 1024.0 * 1024.0;
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "FaultTrace 5s: rd={} wr={} wb={}({:.1f}ms) | fast_wr={} sync={}(caller {:.1f}ms) "
-	    "unreg={} cp_clean={} find={:.1f}ms | dl={} empty={} {:.2f}MiB blocked={} "
-	    "wait={:.1f}ms publish={:.1f}ms | tex={:.1f}ms heap={:.1f}ms mprotect={}({:.1f}ms)\n",
+	    "gpurd={} unreg={} cp_clean={} find={:.1f}ms | dl={} empty={} {:.2f}MiB blocked={} "
+	    "wait={:.1f}ms publish={:.1f}ms | tex={:.1f}ms heap={:.1f}ms mprotect={}({:.1f}ms) "
+	    "rewatch={}({:.2f}MiB) | orig f/s/v/i/h/t/o={}/{}/{}/{}/{}/{}/{}\n",
 	    get(FaultCounter::ReadFaults), get(FaultCounter::WriteFaults),
 	    get(FaultCounter::WriteBackHits), ms(FaultCounter::WriteBackWaitNs),
 	    get(FaultCounter::BufferFastWrites), get(FaultCounter::BufferSyncCalls),
-	    ms(FaultCounter::BufferSyncCallerNs), get(FaultCounter::BufferUnregisteredWrites),
-	    get(FaultCounter::BufferCpClean), ms(FaultCounter::BufferFindNs),
-	    get(FaultCounter::DownloadCalls), get(FaultCounter::DownloadEmpty), mib,
+	    ms(FaultCounter::BufferSyncCallerNs), get(FaultCounter::BufferGpuThreadCalls),
+	    get(FaultCounter::BufferUnregisteredWrites), get(FaultCounter::BufferCpClean),
+	    ms(FaultCounter::BufferFindNs), get(FaultCounter::DownloadCalls),
+	    get(FaultCounter::DownloadEmpty),
+	    static_cast<double>(get(FaultCounter::DownloadBytes)) / kMiB,
 	    get(FaultCounter::DownloadBlocked), ms(FaultCounter::DownloadWaitNs),
 	    ms(FaultCounter::DownloadPublishNs), ms(FaultCounter::TexInvalidateNs),
 	    ms(FaultCounter::HeapInvalidateNs), get(FaultCounter::PageProtectCalls),
-	    ms(FaultCounter::PageProtectNs)));
+	    ms(FaultCounter::PageProtectNs), get(FaultCounter::UploadRewatchRanges),
+	    static_cast<double>(get(FaultCounter::UploadRewatchBytes)) / kMiB,
+	    get(FaultCounter::OriginFault), get(FaultCounter::OriginSpec),
+	    get(FaultCounter::OriginVertex), get(FaultCounter::OriginIndirect),
+	    get(FaultCounter::OriginImageHeap), get(FaultCounter::OriginTexView),
+	    get(FaultCounter::OriginOther)));
 }
 
 static uint32_t render_target_first_bound_slot(const CommandBuffer& buffer) {

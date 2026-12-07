@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
@@ -231,7 +232,13 @@ bool ImageHeap::Refresh(Memory& memory) {
 		const auto [address, end] = PageRange(memory.base, memory.size, m_runs[run].first,
 		                                      m_runs[run].second);
 		m_scratch.resize((end - address) / 4u);
-		if (!LibKernel::Memory::TryReadBufferBacking(address, m_scratch.data(), end - address)) {
+		const bool read_backing = [&] {
+			Common::DebugCounters::ScopedReadOrigin origin(
+			    Common::DebugCounters::ReadOrigin::ImageHeap);
+			return LibKernel::Memory::TryReadBufferBacking(address, m_scratch.data(),
+			                                               end - address);
+		}();
+		if (!read_backing) {
 			std::scoped_lock lock {m_mutex};
 			for (; run < m_runs.size(); ++run) {
 				MarkDirty(memory, m_runs[run].first, m_runs[run].second);
