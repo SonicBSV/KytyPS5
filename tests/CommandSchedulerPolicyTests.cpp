@@ -1,9 +1,12 @@
+#include "graphics/host_gpu/renderer/debugOpWindow.h"
 #include "graphics/host_gpu/renderer/spinWaitPolicy.h"
 #include "graphics/host_gpu/renderer/submitPolicy.h"
 
 #include <cstdio>
+#include <string>
 
 using Libs::Graphics::CanSkipEmptyFlush;
+using Libs::Graphics::DebugOpWindow;
 using Libs::Graphics::EmptyFlushState;
 using Libs::Graphics::kSpinInitialNs;
 using Libs::Graphics::kSpinMaxNs;
@@ -137,6 +140,62 @@ static bool CheckSpinPolicy(unsigned& tested) {
   return true;
 }
 
+static bool CheckDebugOpWindow(unsigned& tested) {
+  // A stalled tick used to keep only its first 24 ops; a hang near submission end (e.g. hair
+  // resolve before the final fullscreen draw) was lost in the omitted middle.
+  for (const uint32_t total : {0u, 1u, 12u, 13u, 24u, 25u, 103u, 500u}) {
+    DebugOpWindow window;
+    for (uint32_t i = 0; i < total; ++i) {
+      window.Add(std::to_string(i));
+    }
+    const auto snap = window.Take();
+    if (snap.total != total || snap.head.size() + snap.tail.size() > 24u ||
+        snap.head.size() > 12u || snap.tail.size() > 12u) {
+      std::fprintf(stderr, "debug window: bad size for total=%u\n", total);
+      return false;
+    }
+    if (total == 0) {
+      if (!snap.last.empty() || !snap.head.empty() || !snap.tail.empty()) {
+        std::fprintf(stderr, "debug window: empty tick retained ops\n");
+        return false;
+      }
+    } else if (snap.last != std::to_string(total - 1u)) {
+      std::fprintf(stderr, "debug window: wrong last op for total=%u\n", total);
+      return false;
+    }
+    for (size_t i = 0; i < snap.head.size(); ++i) {
+      if (snap.head[i] != std::to_string(i)) {
+        std::fprintf(stderr, "debug window: bad head[%zu] for total=%u\n", i, total);
+        return false;
+      }
+    }
+    const uint32_t expected_tail_first = total > 24u ? total - 12u : (total > 12u ? 12u : total);
+    const size_t expected_tail = total > 24u ? 12u : (total > 12u ? total - 12u : 0u);
+    if (snap.tail_first != expected_tail_first || snap.tail.size() != expected_tail ||
+        snap.tail_first < snap.head.size()) {
+      std::fprintf(stderr, "debug window: bad tail bounds for total=%u (first=%u size=%zu)\n",
+                   total, snap.tail_first, snap.tail.size());
+      return false;
+    }
+    for (size_t j = 0; j < snap.tail.size(); ++j) {
+      if (snap.tail[j] != std::to_string(snap.tail_first + j)) {
+        std::fprintf(stderr, "debug window: bad tail[%zu] for total=%u\n", j, total);
+        return false;
+      }
+    }
+    // Take() leaves the window reusable for the next tick.
+    window.Add("next");
+    const auto next = window.Take();
+    if (next.total != 1u || next.head.size() != 1u || next.head[0] != "next" ||
+        !next.tail.empty()) {
+      std::fprintf(stderr, "debug window: state leaked across ticks\n");
+      return false;
+    }
+    ++tested;
+  }
+  return true;
+}
+
 int main() {
   // Only a buffer with no recorded commands, no external semaphores and no callback waiting on
   // CurrentTick() may keep its open command buffer instead of submitting an empty tick.
@@ -174,7 +233,7 @@ int main() {
     tested += 2;
   }
 
-  if (!CheckSpinPolicy(tested)) {
+  if (!CheckSpinPolicy(tested) || !CheckDebugOpWindow(tested)) {
     return 1;
   }
 

@@ -369,9 +369,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_dynamic_state.Invalidate();
 	if (m_debug_trace) {
 		std::lock_guard lock(m_debug_mutex);
-		m_debug_open_ops.clear();
-		m_debug_open_total = 0;
-		m_debug_open_last.clear();
+		m_debug_window.Reset();
 	}
 	return m_command;
 }
@@ -381,11 +379,7 @@ void CommandScheduler::RecordDebugOp(std::string op) {
 		return;
 	}
 	std::lock_guard lock(m_debug_mutex);
-	m_debug_open_total++;
-	m_debug_open_last = op;
-	if (m_debug_open_ops.size() < DebugMaxOpsPerTick) {
-		m_debug_open_ops.push_back(std::move(op));
-	}
+	m_debug_window.Add(std::move(op));
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
@@ -439,16 +433,16 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		DebugTickTrace trace {};
 		std::string    first_op;
 		std::lock_guard lock(m_debug_mutex);
-		trace.tick      = tick;
-		trace.total_ops = m_debug_open_total;
-		trace.ops       = std::move(m_debug_open_ops);
-		trace.last_op   = std::move(m_debug_open_last);
+		auto window      = m_debug_window.Take();
+		trace.tick       = tick;
+		trace.total_ops  = window.total;
+		trace.tail_first = window.tail_first;
+		trace.ops        = std::move(window.head);
+		trace.tail       = std::move(window.tail);
+		trace.last_op    = std::move(window.last);
 		if (verbose && !trace.ops.empty()) {
 			first_op = trace.ops.front();
 		}
-		m_debug_open_ops.clear();
-		m_debug_open_total = 0;
-		m_debug_open_last.clear();
 		if (trace.total_ops != 0) {
 			const auto  total = trace.total_ops;
 			std::string last;
@@ -497,10 +491,16 @@ void CommandScheduler::ReportStalledTicks(uint64_t waiting_tick, uint64_t known_
 			for (size_t i = 0; i < trace.ops.size(); ++i) {
 				fmt::format_to(std::back_inserter(out), "    [{}] {}\n", i, trace.ops[i]);
 			}
-			if (trace.total_ops > trace.ops.size()) {
-				fmt::format_to(std::back_inserter(out),
-				               "    ... {} middle ops omitted (last above)\n",
-				               trace.total_ops - trace.ops.size());
+			if (!trace.tail.empty()) {
+				if (trace.tail_first > trace.ops.size()) {
+					fmt::format_to(std::back_inserter(out),
+					               "    ... {} middle ops omitted (tail below)\n",
+					               trace.tail_first - trace.ops.size());
+				}
+				for (size_t j = 0; j < trace.tail.size(); ++j) {
+					fmt::format_to(std::back_inserter(out), "    [{}] {}\n",
+					               trace.tail_first + j, trace.tail[j]);
+				}
 			}
 		}
 		if (!found) {

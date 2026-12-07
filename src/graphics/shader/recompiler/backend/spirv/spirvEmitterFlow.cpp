@@ -895,8 +895,10 @@ void EmitBarrier(EmitterState& state) {
 	                  ? spv::MemorySemanticsUniformMemoryMask
 	                  : spv::MemorySemanticsWorkgroupMemoryMask;
 	// Shaders read other waves' buffer and image stores with plain loads right after S_BARRIER.
+	// Address and GPU-synthesized V# writes reach buffers without a written descriptor root.
 	const auto written = [](const auto& resource) { return resource.written; };
-	if (std::ranges::any_of(state.program.info.buffers, written) ||
+	if (state.program.has_address_writes ||
+	    std::ranges::any_of(state.program.info.buffers, written) ||
 	    std::ranges::any_of(state.program.info.images, written)) {
 		memory = memory | spv::MemorySemanticsUniformMemoryMask |
 		         spv::MemorySemanticsImageMemoryMask;

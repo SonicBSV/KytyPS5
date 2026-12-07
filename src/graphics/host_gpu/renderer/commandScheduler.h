@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "common/uniqueFunction.h"
+#include "graphics/host_gpu/renderer/debugOpWindow.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -87,9 +88,11 @@ private:
 	};
 
 	struct DebugTickTrace {
-		uint64_t                 tick      = 0;
-		uint32_t                 total_ops = 0;
+		uint64_t                 tick       = 0;
+		uint32_t                 total_ops  = 0;
+		uint32_t                 tail_first = 0;
 		std::vector<std::string> ops;
+		std::deque<std::string>  tail;
 		std::string              last_op;
 	};
 
@@ -101,8 +104,7 @@ private:
 	void ReportStalledTicks(uint64_t waiting_tick, uint64_t known_tick);
 	static void ReportStalledTicksThunk(void* user, uint64_t waiting_tick, uint64_t known_tick);
 
-	static constexpr size_t DebugMaxTicks      = 16;
-	static constexpr size_t DebugMaxOpsPerTick = 24;
+	static constexpr size_t DebugMaxTicks = 16;
 
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
@@ -120,9 +122,7 @@ private:
 	bool                         m_debug_trace          = false;
 	std::mutex                   m_debug_mutex;
 	std::deque<DebugTickTrace>   m_debug_ticks;
-	std::vector<std::string>     m_debug_open_ops;
-	uint32_t                     m_debug_open_total = 0;
-	std::string                  m_debug_open_last;
+	DebugOpWindow                m_debug_window;
 };
 
 } // namespace Libs::Graphics

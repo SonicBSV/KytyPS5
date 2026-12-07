@@ -1793,6 +1793,22 @@ void TestShaderStageBarriers() {
   Check(acquires(image_store, image_options),
         "s_barrier after image stores does not acquire image memory");
 
+  // GPU-synthesized V# stores fall back to IndirectBuffer with no written buffer root
+  // and only has_address_writes set; S_BARRIER must still publish/acquire those bytes.
+  auto address_result =
+      RecompileForTest(shader, MakeCompileOptions(ShaderType::Compute));
+  address_result.program.has_address_writes = true;
+  address_result.program.shader_info_complete = false;
+  const auto compute_options = MakeCompileOptions(ShaderType::Compute);
+  ShaderRecompiler::IR::CollectShaderInfo(address_result.program,
+                                          compute_options.input_info);
+  const auto address_spirv = ShaderRecompiler::Spirv::EmitProgram(
+      address_result.program, compute_options.input_info);
+  CheckSpirvBinaryValidates(address_spirv);
+  Check(DisassembleSpirvBinary(address_spirv).find(
+            "OpControlBarrier %uint_2 %uint_2 %uint_2376") != std::string::npos,
+        "s_barrier with unbound address writes does not acquire buffer memory");
+
   const auto vertex_result =
       RecompileForTest(shader, MakeCompileOptions(ShaderType::Vertex));
   CheckSpirvBinaryValidates(vertex_result.spirv);
