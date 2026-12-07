@@ -1,4 +1,4 @@
-﻿#include "graphics/presentation/window.h"
+#include "graphics/presentation/window.h"
 
 #include "common/assert.h"
 #include "common/common.h"
@@ -793,9 +793,17 @@ static void WindowCreate(WindowContext& context) {
 	int height = static_cast<int>(context.graphic_ctx.screen_height);
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
-	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures.
-	if (Config::RenderDocEnabled()) {
+	// RenderDoc can hide Wayland Vulkan surface support; prefer X11 for captures. By default
+	// also prefer X11/XWayland: SDL's Wayland path probes libdecor -> GTK -> GIO/GVFS (25 s
+	// D-Bus stalls on KDE), and XWayland is the most tested Vulkan WSI path on NVIDIA.
+	// Explicit SDL_VIDEODRIVER / SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR from the user still win.
+	if (Config::RenderDocEnabled() || std::getenv("SDL_VIDEODRIVER") == nullptr) {
 		SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "x11,wayland");
+	}
+	// KDE/GNOME provide server-side xdg-decoration, so libdecor (and its GTK plugin) is not
+	// needed even when the user explicitly selects Wayland.
+	if (std::getenv("SDL_VIDEO_WAYLAND_ALLOW_LIBDECOR") == nullptr) {
+		SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "0");
 	}
 #endif
 	if (!SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {

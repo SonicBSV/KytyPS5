@@ -21,6 +21,7 @@ public:
 		m_active.push_back({ShutdownCallback<Lifecycle>(), EmergencyCallback<Lifecycle>()});
 		if (m_print) {
 			std::printf("Initialized: %s\n", Lifecycle::name);
+			std::fflush(stdout);
 		}
 	}
 
