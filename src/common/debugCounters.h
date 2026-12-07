@@ -129,6 +129,15 @@ inline std::atomic<uint64_t> g_peaks[static_cast<int>(Peak::Count)] {};
 inline std::atomic<bool>       g_fault_enabled {false};
 inline std::atomic<uint64_t>   g_fault_counters[static_cast<int>(FaultCounter::Count)] {};
 inline thread_local ReadOrigin t_read_origin = ReadOrigin::Other;
+struct DirtyReadInfo {
+	uint64_t vaddr       = 0;
+	uint64_t size        = 0;
+	uint64_t dirty_begin = 0;
+	uint64_t dirty_end   = 0;
+};
+inline thread_local DirtyReadInfo t_last_dirty_read {};
+inline std::atomic<uint32_t>      g_srt_samples {0};
+inline std::atomic<uint32_t>      g_dispatch_samples {0};
 } // namespace Detail
 
 [[nodiscard]] inline bool FaultTraceEnabled() noexcept {
@@ -185,8 +194,43 @@ inline void AddOriginDownload() noexcept {
 	AddFault(counter);
 }
 
+// Records the exact-read request and GPU-dirty bounds before DownloadBufferMemory consumes
+// them.
+inline void RecordDirtyRead(uint64_t vaddr, uint64_t size, uint64_t begin, uint64_t end) noexcept {
+	if (!FaultTraceEnabled()) {
+		return;
+	}
+	Detail::t_last_dirty_read = {vaddr, size, begin, end};
+}
+
+[[nodiscard]] inline Detail::DirtyReadInfo LastDirtyRead() noexcept {
+	return Detail::t_last_dirty_read;
+}
+
+// Bounded per 5 s interval so loading screens do not exhaust the sample before gameplay.
+[[nodiscard]] inline bool TakeReadbackSample(ReadOrigin origin) noexcept {
+	if (!FaultTraceEnabled()) {
+		return false;
+	}
+	if (origin != ReadOrigin::SrtWalker && origin != ReadOrigin::IndirectDispatch) {
+		return false;
+	}
+	auto& quota =
+	    origin == ReadOrigin::SrtWalker ? Detail::g_srt_samples : Detail::g_dispatch_samples;
+	constexpr uint32_t kLimit = 6;
+	auto               count  = quota.load(std::memory_order_relaxed);
+	while (count < kLimit) {
+		if (quota.compare_exchange_weak(count, count + 1, std::memory_order_relaxed)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Drains the interval totals for the GPU thread's periodic report.
 inline bool TakeFaultSnapshot(uint64_t* out) noexcept {
+	Detail::g_srt_samples.store(0, std::memory_order_relaxed);
+	Detail::g_dispatch_samples.store(0, std::memory_order_relaxed);
 	bool any = false;
 	for (size_t i = 0; i < static_cast<size_t>(FaultCounter::Count); ++i) {
 		out[i] = Detail::g_fault_counters[i].exchange(0, std::memory_order_relaxed);

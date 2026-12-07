@@ -168,7 +168,8 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 	return reinterpret_cast<const uint8_t*>(plan.srt_scratch.data());
 }
 
-thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
+thread_local const Xbyak::CodeGenerator* t_running_walker   = nullptr;
+thread_local SrtWalkIdentity             t_running_identity {};
 
 class RuntimeValidator {
 public:
@@ -1464,10 +1465,12 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	flat.assign(plan.srt_reads.size(), 0u);
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
-	t_running_walker = plan.srt_code.get();
+	t_running_walker   = plan.srt_code.get();
+	t_running_identity = {static_cast<uint32_t>(plan.stage), plan.shader_hash};
 	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
 	                                                     plan.srt_scratch.data(), runtime.shader_base);
-	t_running_walker = nullptr;
+	t_running_walker   = nullptr;
+	t_running_identity = {};
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
@@ -1522,6 +1525,10 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValue
 
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value) {
 	return RuntimeValidator(program, RuntimeValueType::Any, true).Run(value);
+}
+
+SrtWalkIdentity SrtWalkerActiveIdentity() noexcept {
+	return t_running_identity;
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {

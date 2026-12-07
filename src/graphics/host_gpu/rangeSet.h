@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -77,6 +78,31 @@ public:
 		}
 		--it;
 		return it->first <= address && it->second >= end;
+	}
+
+	// Outer bounds of the stored ranges intersecting [address, address + size); {0, 0} if none.
+	[[nodiscard]] std::pair<uint64_t, uint64_t> OverlappingBounds(uint64_t address,
+	                                                            uint64_t size) const {
+		const auto end = End(address, size);
+		auto       it  = m_ranges.upper_bound(address);
+		if (it != m_ranges.begin()) {
+			--it;
+		}
+		uint64_t first = 0;
+		uint64_t last  = 0;
+		bool     found = false;
+		for (; it != m_ranges.end() && it->first < end; ++it) {
+			const auto begin = std::max(address, it->first);
+			const auto stop  = std::min(end, it->second);
+			if (begin < stop) {
+				if (!found) {
+					first = it->first;
+					found = true;
+				}
+				last = it->second;
+			}
+		}
+		return {first, last};
 	}
 
 	template <typename Func>

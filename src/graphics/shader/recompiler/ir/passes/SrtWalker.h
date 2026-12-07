@@ -79,6 +79,12 @@ bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);
 bool WalkedActive(const ResourcePlan& plan, uint32_t source);
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
+struct SrtWalkIdentity {
+	uint32_t stage       = 0;
+	uint64_t shader_hash = 0;
+};
+// Stage/hash of the plan whose walker is running on this thread, or zeroes outside WalkSrt.
+SrtWalkIdentity SrtWalkerActiveIdentity() noexcept;
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

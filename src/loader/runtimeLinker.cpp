@@ -649,10 +649,31 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			uint32_t value = 0;
 			Common::DebugCounters::ScopedReadOrigin read_origin(
 			    Common::DebugCounters::ReadOrigin::SrtWalker);
-			if (!Libs::LibKernel::Memory::TryReadBufferBacking(info->r10, &value, sizeof(value)) &&
+			const bool read_ok = Libs::LibKernel::Memory::TryReadBufferBacking(
+			    info->r10, &value, sizeof(value));
+			if (!read_ok &&
 			    Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 				return true;
+			}
+			if (Common::DebugCounters::TakeReadbackSample(
+			        Common::DebugCounters::ReadOrigin::SrtWalker)) {
+				const auto last = Common::DebugCounters::LastDirtyRead();
+				const auto id   = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerActiveIdentity();
+				std::array<uint32_t, 4> near {};
+				const auto near_addr = info->r10 & ~uint64_t {15};
+				const bool near_ok =
+				    Libs::LibKernel::Memory::TryReadBacking(near_addr, near.data(),
+				                                            sizeof(near));
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "ReadbackSample w: stage={} hash=0x{:016x} addr=0x{:x} val=0x{:08x} "
+				    "dirty=[0x{:x},0x{:x}) ({} KiB off={}) last=0x{:x} near{}="
+				    "{:08x} {:08x} {:08x} {:08x}\n",
+				    id.stage, id.shader_hash, info->r10, value, last.dirty_begin,
+				    last.dirty_end, (last.dirty_end - last.dirty_begin) / 1024,
+				    last.dirty_end > last.dirty_begin ? info->r10 - last.dirty_begin : 0,
+				    last.vaddr, near_ok ? "" : "(unbacked)", near[0], near[1], near[2],
+				    near[3]));
 			}
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, value);
 			return true;

@@ -294,6 +294,13 @@ void TestRangeSet() {
             intersections[0].second == 0x1100 &&
             intersections[1].first == 0x1200 && intersections[1].second == 0x1220,
         "range set did not merge and intersect exact byte ranges");
+  using Bounds = std::pair<uint64_t, uint64_t>;
+  Check(ranges.OverlappingBounds(0x1010, 4) == Bounds {0x1000, 0x1100} &&
+            ranges.OverlappingBounds(0x10f0, 0x120) == Bounds {0x1000, 0x1240} &&
+            ranges.OverlappingBounds(0x1100, 0x100) == Bounds {0, 0} &&
+            ranges.OverlappingBounds(0x0fff, 2) == Bounds {0x1000, 0x1100} &&
+            ranges.OverlappingBounds(0x1240, 1) == Bounds {0, 0},
+        "range set overlapping bounds did not preserve outer half-open bounds");
   ranges.Subtract(0x1040, 0x1e0);
   intersections.clear();
   ranges.ForEachInRange(0x1000, 0x300, [&](uint64_t start, uint64_t end) {

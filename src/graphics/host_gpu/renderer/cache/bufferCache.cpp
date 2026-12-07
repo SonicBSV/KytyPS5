@@ -340,6 +340,11 @@ void BufferCache::ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, b
 		}
 		auto& buffer = m_slot_buffers[id];
 		if (IsRegionGpuModified(vaddr, size)) {
+			if (exact && Common::DebugCounters::FaultTraceEnabled()) {
+				const auto [dirty_begin, dirty_end] =
+				    m_gpu_modified_ranges.OverlappingBounds(vaddr, size);
+				Common::DebugCounters::RecordDirtyRead(vaddr, size, dirty_begin, dirty_end);
+			}
 			const auto window = exact ? BackingReadWindowSize : DownloadWindowSize;
 			const auto start =
 			    std::max(Common::AlignDown(vaddr, window), buffer.CpuAddress());
