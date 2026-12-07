@@ -8,8 +8,11 @@
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -40,6 +43,9 @@ public:
 	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation);
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
+
+	// Attributes emitted draws/dispatches to their submit tick under --graphics-debug-dump.
+	void RecordDebugOp(std::string op);
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
@@ -80,10 +86,22 @@ private:
 		uint64_t                     tick = 0;
 	};
 
+	struct DebugTickTrace {
+		uint64_t                 tick      = 0;
+		uint32_t                 total_ops = 0;
+		std::vector<std::string> ops;
+		std::string              last_op;
+	};
+
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
+	void ReportStalledTicks(uint64_t waiting_tick, uint64_t known_tick);
+	static void ReportStalledTicksThunk(void* user, uint64_t waiting_tick, uint64_t known_tick);
+
+	static constexpr size_t DebugMaxTicks      = 16;
+	static constexpr size_t DebugMaxOpsPerTick = 24;
 
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
@@ -98,6 +116,12 @@ private:
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
 	OperationState               m_operation_state      = OperationState::Open;
+	bool                         m_debug_trace          = false;
+	std::mutex                   m_debug_mutex;
+	std::deque<DebugTickTrace>   m_debug_ticks;
+	std::vector<std::string>     m_debug_open_ops;
+	uint32_t                     m_debug_open_total = 0;
+	std::string                  m_debug_open_last;
 };
 
 } // namespace Libs::Graphics

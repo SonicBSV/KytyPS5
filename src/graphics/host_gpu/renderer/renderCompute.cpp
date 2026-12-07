@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -32,6 +33,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -364,6 +366,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
+		if (graphics_debug_dump_enabled()) {
+			auto& scheduler = m_context.GetCommandScheduler();
+			scheduler.RecordDebugOp(fmt::format("consumed_meta cs=0x{:016x}", program.shader_hash));
+			LOGF("GraphicsRenderDispatchConsumed: shader=0x%016" PRIx64 " hash=0x%016" PRIx64
+			     " tick=%" PRIu64 " completed_tick=%" PRIu64 "\n",
+			     cs_regs.cs_regs.data_addr, program.shader_hash, scheduler.CurrentTick(),
+			     scheduler.GetMasterSemaphore().KnownGpuTick());
+		}
 		ResetBindings();
 		return;
 	}
@@ -489,6 +499,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	if (graphics_debug_dump_enabled()) {
+		m_context.GetCommandScheduler().RecordDebugOp(fmt::format(
+		    "dispatch cs=0x{:016x} groups={}x{}x{} local={}x{}x{}", program.shader_hash,
+		    thread_group_x, thread_group_y, thread_group_z, input_info.threads_num[0],
+		    input_info.threads_num[1], input_info.threads_num[2]));
+	}
 
 	// The removed host fence also ordered read-only dispatches before later writers.
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
@@ -502,11 +518,14 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
-	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
-	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
-	    (args.x == 0 || args.y == 0 || args.z == 0)) {
+	const bool args_gpu_dirty =
+	    m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args));
+	const bool args_backed =
+	    !args_gpu_dirty && LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args));
+	if (args_backed && (args.x == 0 || args.y == 0 || args.z == 0)) {
 		return;
 	}
+	const bool debug_dump = graphics_debug_dump_enabled();
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
 		return;
@@ -516,6 +535,17 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	input_info.indirect_args_address = args_addr;
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
+	const auto& program = input_info.stage.module->info;
+	if (debug_dump) {
+		auto& scheduler = m_context.GetCommandScheduler();
+		LOGF("GraphicsRenderDispatchIndirect: frame=%u shader=0x%016" PRIx64
+		     " hash=0x%016" PRIx64 " tick=%" PRIu64 " completed_tick=%" PRIu64
+		     " args_addr=0x%016" PRIx64 " args_dirty=%d groups=%ux%ux%u mode=0x%08" PRIx32 "\n",
+		     static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()), cs_regs.cs_regs.data_addr,
+		     program.shader_hash, scheduler.CurrentTick(),
+		     scheduler.GetMasterSemaphore().KnownGpuTick(), args_addr,
+		     (!args_backed && args_gpu_dirty) ? 1 : 0, args.x, args.y, args.z, mode);
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -523,7 +553,6 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
-	const auto& program = input_info.stage.module->info;
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}
@@ -547,6 +576,12 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	if (debug_dump) {
+		m_context.GetCommandScheduler().RecordDebugOp(fmt::format(
+		    "dispatch_indirect cs=0x{:016x} dirty={} groups={}x{}x{} args_addr=0x{:x}",
+		    program.shader_hash, (!args_backed && args_gpu_dirty) ? 1 : 0, args.x, args.y, args.z,
+		    args_addr));
+	}
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
 }

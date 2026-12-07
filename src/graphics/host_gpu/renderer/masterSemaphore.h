@@ -28,14 +28,23 @@ public:
 	}
 	[[nodiscard]] vk::Semaphore Handle() const noexcept { return m_semaphore; }
 
+	// Debug-only: called when a timed wait slice expires so the owner can dump the tick's work.
+	using StallReporter = void (*)(void* user, uint64_t waiting_tick, uint64_t known_tick);
+	void SetStallReporter(void* user, StallReporter reporter) noexcept {
+		m_stall_user.store(user, std::memory_order_relaxed);
+		m_stall_reporter.store(reporter, std::memory_order_release);
+	}
+
 	void Refresh();
 	void Wait(uint64_t tick);
 
 private:
-	GraphicContext&       m_graphics;
-	vk::Semaphore         m_semaphore = nullptr;
-	std::atomic<uint64_t> m_gpu_tick {0};
-	std::atomic<uint64_t> m_current_tick {1};
+	GraphicContext&            m_graphics;
+	vk::Semaphore              m_semaphore = nullptr;
+	std::atomic<void*>         m_stall_user {nullptr};
+	std::atomic<StallReporter> m_stall_reporter {nullptr};
+	std::atomic<uint64_t>      m_gpu_tick {0};
+	std::atomic<uint64_t>      m_current_tick {1};
 };
 
 } // namespace Libs::Graphics

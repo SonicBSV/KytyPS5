@@ -1134,6 +1134,21 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 	}
 
+	const bool  debug_dump = graphics_debug_dump_enabled();
+	const auto* vs_module  = vertex_stages.front().stage.module;
+	const auto* ps_module  = state.ps_active ? state.ps_input_info.stage.module : nullptr;
+	if (debug_dump) {
+		auto& scheduler = m_context.GetCommandScheduler();
+		LOGF("GraphicsRenderDrawExec begin: frame=%u tick=%" PRIu64 " known=%" PRIu64
+		     " %s vs=0x%016" PRIx64 " vs_id=0x%016" PRIx64 " ps=0x%016" PRIx64
+		     " ps_id=0x%016" PRIx64 " count=%u inst=%u\n",
+		     static_cast<uint32_t>(m_context.GetGpu().GetFrameNum()), scheduler.CurrentTick(),
+		     scheduler.GetMasterSemaphore().KnownGpuTick(), draw.Name(),
+		     vs_module->info.shader_hash, vs_module->id,
+		     ps_module != nullptr ? ps_module->info.shader_hash : 0,
+		     ps_module != nullptr ? ps_module->id : 0, draw.index_count, draw.instance_count);
+	}
+
 	// Mesh shaders read the original guest indices in whole DWORDs by device address. Their buffer
 	// exists before the descriptors bind, so creating it merges no buffer this draw binds.
 	uint64_t index_begin = 0;
@@ -1278,9 +1293,24 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
+	if (debug_dump) {
+		auto& scheduler = m_context.GetCommandScheduler();
+		scheduler.RecordDebugOp(fmt::format(
+		    "draw {}{} vs=0x{:016x} ps=0x{:016x} ps_id=0x{:016x} count={} inst={}", draw.Name(),
+		    args_buffer.first != nullptr || emit.indirect.address != 0 ? "(indirect)" : "",
+		    vs_module->info.shader_hash, ps_module != nullptr ? ps_module->info.shader_hash : 0,
+		    ps_module != nullptr ? ps_module->id : 0, draw.index_count, draw.instance_count));
+		LOGF("GraphicsRenderDrawExec emitted: tick=%" PRIu64 " ps_id=0x%016" PRIx64 "\n",
+		     scheduler.CurrentTick(), ps_module != nullptr ? ps_module->id : 0);
+	}
+
 	if (shader_write_stages) {
 		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
+	}
+	if (debug_dump) {
+		LOGF("GraphicsRenderDrawExec end: ps_id=0x%016" PRIx64 "\n",
+		     ps_module != nullptr ? ps_module->id : 0);
 	}
 }
 

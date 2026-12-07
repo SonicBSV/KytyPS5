@@ -4,7 +4,9 @@
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/debug.h"
 
+#include <chrono>
 #include <fmt/format.h>
 
 namespace Libs::Graphics {
@@ -58,7 +60,40 @@ void MasterSemaphore::Wait(uint64_t tick) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	vk::Result result;
+	if (!graphics_debug_dump_enabled()) {
+		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	} else {
+		// Bounded slices surface a stuck tick without changing normal-run waits. Refresh also
+		// notices device loss instead of waiting forever on a dead queue.
+		constexpr uint64_t slice_ns = 2'000'000'000ull;
+		const auto         begin    = std::chrono::steady_clock::now();
+		uint32_t           timeouts = 0;
+		for (;;) {
+			result = m_graphics.device.waitSemaphores(&wait_info, slice_ns);
+			if (result != vk::Result::eTimeout) {
+				break;
+			}
+			Refresh();
+			if (IsFree(tick)) {
+				result = vk::Result::eSuccess;
+				break;
+			}
+			timeouts++;
+			if (timeouts == 2 || (timeouts % 5u == 0 && timeouts <= 30u)) {
+				const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+				                           std::chrono::steady_clock::now() - begin)
+				                           .count();
+				const auto known = KnownGpuTick();
+				Log::WriteToConsoleAndLog(
+				    fmt::format("MasterSemaphore::Wait stalled: tick={} known={} waited_ms={}\n",
+				                tick, known, waited_ms));
+				if (const auto reporter = m_stall_reporter.load(std::memory_order_acquire)) {
+					reporter(m_stall_user.load(std::memory_order_relaxed), tick, known);
+				}
+			}
+		}
+	}
 	if (result != vk::Result::eSuccess) {
 		Log::WriteToConsoleAndLog(
 		    fmt::format("MasterSemaphore: vkWaitSemaphores failed (tick {}): {} ({})\n", tick,

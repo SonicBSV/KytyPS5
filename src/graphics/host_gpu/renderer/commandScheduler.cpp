@@ -2,10 +2,16 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/debug.h"
 
 #include <algorithm>
+#include <cinttypes>
+#include <fmt/format.h>
+#include <iterator>
 #include <optional>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -77,9 +83,15 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
-      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {}
+      m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }) {
+	m_debug_trace = graphics_debug_dump_enabled();
+	if (m_debug_trace) {
+		m_master.SetStallReporter(this, &CommandScheduler::ReportStalledTicksThunk);
+	}
+}
 
 CommandScheduler::~CommandScheduler() {
+	m_master.SetStallReporter(nullptr, nullptr);
 	Shutdown();
 }
 
@@ -297,7 +309,25 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	m_command.m_buffer = m_command_pool.Commit();
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
+	if (m_debug_trace) {
+		std::lock_guard lock(m_debug_mutex);
+		m_debug_open_ops.clear();
+		m_debug_open_total = 0;
+		m_debug_open_last.clear();
+	}
 	return m_command;
+}
+
+void CommandScheduler::RecordDebugOp(std::string op) {
+	if (!m_debug_trace) {
+		return;
+	}
+	std::lock_guard lock(m_debug_mutex);
+	m_debug_open_total++;
+	m_debug_open_last = op;
+	if (m_debug_open_ops.size() < DebugMaxOpsPerTick) {
+		m_debug_open_ops.push_back(std::move(op));
+	}
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
@@ -339,8 +369,78 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 
+	if (m_debug_trace) {
+		DebugTickTrace trace {};
+		std::string    first_op;
+		{
+			std::lock_guard lock(m_debug_mutex);
+			trace.tick           = tick;
+			trace.total_ops      = m_debug_open_total;
+			trace.ops            = std::move(m_debug_open_ops);
+			trace.last_op        = std::move(m_debug_open_last);
+			if (!trace.ops.empty()) {
+				first_op = trace.ops.front();
+			}
+			m_debug_open_ops.clear();
+			m_debug_open_total = 0;
+			m_debug_open_last.clear();
+			if (trace.total_ops != 0) {
+				m_debug_ticks.push_back(std::move(trace));
+				while (m_debug_ticks.size() > DebugMaxTicks) {
+					m_debug_ticks.pop_front();
+				}
+				const auto& stored = m_debug_ticks.back();
+				LOGF("CommandScheduler::Submit: tick=%" PRIu64 " known=%" PRIu64 " ops=%u "
+				     "first=[%s] last=[%s]\n",
+				     tick, m_master.KnownGpuTick(), stored.total_ops, first_op.c_str(),
+				     stored.last_op.c_str());
+			} else {
+				LOGF("CommandScheduler::Submit: tick=%" PRIu64 " known=%" PRIu64 " ops=0\n", tick,
+				     m_master.KnownGpuTick());
+			}
+		}
+	}
+
 	m_command.m_buffer = nullptr;
 	return tick;
+}
+
+void CommandScheduler::ReportStalledTicksThunk(void* user, uint64_t waiting_tick,
+                                               uint64_t known_tick) {
+	static_cast<CommandScheduler*>(user)->ReportStalledTicks(waiting_tick, known_tick);
+}
+
+void CommandScheduler::ReportStalledTicks(uint64_t waiting_tick, uint64_t known_tick) {
+	fmt::memory_buffer out;
+	{
+		std::lock_guard lock(m_debug_mutex);
+		fmt::format_to(std::back_inserter(out),
+		               "CommandScheduler({}) uncompleted ticks in ({}, {}]:\n",
+		               static_cast<const void*>(this), known_tick, waiting_tick);
+		bool found = false;
+		for (const auto& trace: m_debug_ticks) {
+			if (trace.tick <= known_tick || trace.tick > waiting_tick) {
+				continue;
+			}
+			found = true;
+			fmt::format_to(std::back_inserter(out), "  tick={} ops={} last=[{}]\n", trace.tick,
+			               trace.total_ops, trace.last_op);
+			for (size_t i = 0; i < trace.ops.size(); ++i) {
+				fmt::format_to(std::back_inserter(out), "    [{}] {}\n", i, trace.ops[i]);
+			}
+			if (trace.total_ops > trace.ops.size()) {
+				fmt::format_to(std::back_inserter(out),
+				               "    ... {} middle ops omitted (last above)\n",
+				               trace.total_ops - trace.ops.size());
+			}
+		}
+		if (!found) {
+			fmt::format_to(std::back_inserter(out),
+			               "  (no recorded draw/dispatch ops retained for this scheduler)\n");
+		}
+	}
+	out.push_back('\0');
+	Log::WriteToConsoleAndLog(out.data());
 }
 
 void CommandScheduler::BeginNext() {

@@ -558,8 +558,25 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	} execution_scope(execution);
 
 	ProcessPm4(execution);
-	return execution.m_buffer_stack.empty() ? Pm4ProcessResult::Complete
-	                                        : Pm4ProcessResult::Blocked;
+	const bool complete = execution.m_buffer_stack.empty();
+	if (graphics_debug_dump_enabled()) {
+		auto& scheduler = GetScheduler();
+		if (complete) {
+			LOGF("CommandProcessor::Process complete: async=%d next_tick=%" PRIu64
+			     " known=%" PRIu64 "\n",
+			     IsAsyncComputeQueue() ? 1 : 0, scheduler.CurrentTick(),
+			     scheduler.GetMasterSemaphore().KnownGpuTick());
+		} else if (execution.m_suspended) {
+			static std::atomic<uint32_t> log_count {0};
+			if (log_count.fetch_add(1, std::memory_order_relaxed) < 32u) {
+				LOGF("CommandProcessor::Process suspended: async=%d next_tick=%" PRIu64
+				     " known=%" PRIu64 "\n",
+				     IsAsyncComputeQueue() ? 1 : 0, scheduler.CurrentTick(),
+				     scheduler.GetMasterSemaphore().KnownGpuTick());
+			}
+		}
+	}
+	return complete ? Pm4ProcessResult::Complete : Pm4ProcessResult::Blocked;
 }
 
 void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain) {

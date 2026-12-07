@@ -251,12 +251,28 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
-	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	const auto* stage      = ShaderRecompiler::StageName(key.stage);
+	const bool  debug_dump = graphics_debug_dump_enabled();
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
+	std::chrono::steady_clock::time_point module_begin;
+	if (debug_dump) {
+		module_begin = std::chrono::steady_clock::now();
+		PipelineCacheLog("ShaderModule create begin: {} hash=0x{:016x} id=0x{:016x} words={} "
+		                 "validate={}",
+		                 stage, key.hash, id, result.spirv.size(),
+		                 Config::ShaderValidationEnabled());
+	}
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+	auto vk_module = CompileSPV(result.spirv, m_graphics.device);
+	if (debug_dump) {
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                            std::chrono::steady_clock::now() - module_begin)
+		                            .count();
+		PipelineCacheLog("ShaderModule create end: id=0x{:016x} elapsed_ms={}", id, elapsed_ms);
+	}
 	auto& module = program.modules.emplace_back(ShaderModule {
 	    .id             = id,
-	    .module         = CompileSPV(result.spirv, m_graphics.device),
+	    .module         = vk_module,
 	    .info           = std::move(info),
 	    .specialization = program.specialization,
 	    .function_code  = {function_code.begin(), function_code.end()},
@@ -998,11 +1014,20 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		return pipeline;
 	}
 
-	if (graphics_debug_dump_enabled()) {
+	const bool debug_dump = graphics_debug_dump_enabled();
+	std::chrono::steady_clock::time_point create_begin;
+	if (debug_dump) {
 		ShaderDbgDumpInputInfo(vs_input_info);
 		if (ps_active) {
 			ShaderDbgDumpInputInfo(ps_input_info);
 		}
+		create_begin = std::chrono::steady_clock::now();
+		PipelineCacheLog(
+		    "PipelineCreate gfx begin: vs=0x{:016x} vs_id=0x{:016x} ps=0x{:016x} ps_id=0x{:016x} "
+		    "colors={} depth={}",
+		    stages[0]->info.shader_hash, stages[0]->id,
+		    ps_active ? stages[3]->info.shader_hash : 0, ps_active ? stages[3]->id : 0, color_count,
+		    vk::to_string(rendering.depth_format));
 	}
 
 	{
@@ -1011,8 +1036,22 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
 	}
+	if (debug_dump) {
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                            std::chrono::steady_clock::now() - create_begin)
+		                            .count();
+		PipelineCacheLog("PipelineCreate gfx end: vs_id=0x{:016x} ps_id=0x{:016x} elapsed_ms={}",
+		                 stages[0]->id, ps_active ? stages[3]->id : 0, elapsed_ms);
+	}
 	StorePipeline(key);
 	CheckpointDriverCache();
+	if (debug_dump) {
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                            std::chrono::steady_clock::now() - create_begin)
+		                            .count();
+		PipelineCacheLog("PipelineCreate gfx stored: vs_id=0x{:016x} ps_id=0x{:016x} elapsed_ms={}",
+		                 stages[0]->id, ps_active ? stages[3]->id : 0, elapsed_ms);
+	}
 
 	return pipeline;
 }
@@ -1028,8 +1067,13 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		return pipeline;
 	}
 
-	if (graphics_debug_dump_enabled()) {
+	const bool debug_dump = graphics_debug_dump_enabled();
+	std::chrono::steady_clock::time_point create_begin;
+	if (debug_dump) {
 		ShaderDbgDumpInputInfo(input_info);
+		create_begin = std::chrono::steady_clock::now();
+		PipelineCacheLog("PipelineCreate cs begin: cs=0x{:016x} id=0x{:016x}",
+		                 module.info.shader_hash, module.id);
 	}
 
 	{
@@ -1037,6 +1081,13 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+	}
+	if (debug_dump) {
+		const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+		                            std::chrono::steady_clock::now() - create_begin)
+		                            .count();
+		PipelineCacheLog("PipelineCreate cs end: id=0x{:016x} elapsed_ms={}", module.id,
+		                 elapsed_ms);
 	}
 	CheckpointDriverCache();
 
