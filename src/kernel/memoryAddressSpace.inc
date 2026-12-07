@@ -78,6 +78,15 @@ public:
 			EXIT("direct-memory backing: writable alias failed: %d\n", errno);
 		}
 		m_backing_base = static_cast<uint8_t*>(backing);
+#if defined(MADV_HUGEPAGE)
+		// Best-effort 2 MiB pages for guest direct memory: cuts STLB misses on hosts with small
+		// 4 KiB TLBs (e.g. Coffee Lake i7-9700F). The kernel splits huge pages automatically if
+		// write tracking protects a 4 KiB subrange, so correctness is unaffected. Takes effect
+		// when /sys/kernel/mm/transparent_hugepage/shmem_enabled is 'always' or 'advise'.
+		const bool thp_requested = madvise(m_backing_base, m_size, MADV_HUGEPAGE) == 0;
+		LOGF("\t guest direct-memory THP (MADV_HUGEPAGE): %s\n",
+		     thp_requested ? "requested" : "unavailable");
+#endif
 #endif
 	}
 
@@ -420,11 +429,19 @@ private:
 
 	bool MapView(uint64_t vaddr, uint64_t size, uint64_t backing_offset, VirtualMemory::Mode mode,
 	             FailureReason* failure_reason) {
-		if (mmap(reinterpret_cast<void*>(vaddr), size, GetProtect(mode), MAP_SHARED | MAP_FIXED,
-		         m_fd, static_cast<off_t>(backing_offset)) == MAP_FAILED) {
+		auto* view = mmap(reinterpret_cast<void*>(vaddr), size, GetProtect(mode),
+		                  MAP_SHARED | MAP_FIXED, m_fd, static_cast<off_t>(backing_offset));
+		if (view == MAP_FAILED) {
 			SetFailure(failure_reason, FailureReason::FixedMapViewFailed);
 			return false;
 		}
+#if defined(MADV_HUGEPAGE)
+		// VMA flags are per mapping, not inherited from the backing alias: request THP on large
+		// accessible guest views as well. Ignored on kernels without shmem THP.
+		if (size >= (2ull << 20) && mode != VirtualMemory::Mode::NoAccess) {
+			(void)madvise(view, size, MADV_HUGEPAGE);
+		}
+#endif
 		return true;
 	}
 

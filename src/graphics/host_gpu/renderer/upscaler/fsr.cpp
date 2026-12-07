@@ -7,6 +7,7 @@
 
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
+#include <string>
 #include <string_view>
 #include <vulkan/vulkan_format_traits.hpp>
 
@@ -144,17 +145,36 @@ void Load() {
 		Warn("no folder is set");
 		return;
 	}
-	g_module =
-	    SDL_LoadObject(Common::PathToString(folder / "amd_fidelityfx_loader_vk.dll").c_str());
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	static constexpr std::string_view kLoaderNames[] = {"amd_fidelityfx_loader_vk.dll"};
+#else
+	// AMD ships prebuilt binaries for Windows only; a from-source FFX SDK build on Linux
+	// installs libamd_fidelityfx_loader_vk.so. Keep the .dll name as a fallback (dlopen
+	// accepts any ELF object regardless of its extension).
+	static constexpr std::string_view kLoaderNames[] = {"libamd_fidelityfx_loader_vk.so",
+	                                                    "amd_fidelityfx_loader_vk.dll"};
+#endif
+	std::string tried;
+	for (const std::string_view name: kLoaderNames) {
+		if (!tried.empty()) {
+			tried += ", ";
+		}
+		tried += std::string(name);
+		g_module = SDL_LoadObject(Common::PathToString(folder / std::string(name)).c_str());
+		if (g_module != nullptr) {
+			break;
+		}
+	}
 	if (g_module == nullptr) {
-		Warn(fmt::format("{} has no amd_fidelityfx_loader_vk.dll for this system",
-		                 Common::PathToString(folder)));
+		Warn(fmt::format("{} has no usable FFX loader for this system (tried {})",
+		                 Common::PathToString(folder), tried));
 		return;
 	}
 	if (!Bind(g_api.create, "ffxCreateContext") || !Bind(g_api.destroy, "ffxDestroyContext") ||
 	    !Bind(g_api.query, "ffxQuery") || !Bind(g_api.dispatch, "ffxDispatch")) {
 		Warn("the FidelityFX loader lacks an entry point");
 		Shutdown();
+		return;
 	}
 }
 
@@ -176,17 +196,21 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
 	                                  &version};
 	if (g_api.query(nullptr, &versions.header) != FFX_API_RETURN_OK || count == 0 ||
 	    version == nullptr) {
-		Warn("amd_fidelityfx_upscaler_vk.dll is missing or has no upscaler for this GPU");
+		Warn("the FidelityFX upscaler provider library is missing or has no upscaler for this GPU");
 		Shutdown();
 		return;
 	}
-	Log::WriteToConsoleAndLog(fmt::format("FSR: upscaling PSSR with FSR {} from the DLLs in {}\n",
-	                                      version, Common::PathToString(Config::GetFsrFolder())));
+	Log::WriteToConsoleAndLog(
+	    fmt::format("FSR: upscaling PSSR with FSR {} from the libraries in {}\n", version,
+	                Common::PathToString(Config::GetFsrFolder())));
 }
 
 void Shutdown() {
-	SDL_UnloadObject(g_module);
-	g_module  = nullptr;
+	if (g_module != nullptr) {
+		SDL_UnloadObject(g_module);
+		g_module = nullptr;
+	}
+	g_api     = {};
 	g_backend = {};
 }
 

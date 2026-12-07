@@ -171,6 +171,7 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
 		m_ui->pssrLayout->setRowVisible(0, pro);
 		m_ui->pssrLayout->setRowVisible(1, pro && upscaler == Configuration::PssrUpscaler::DLSS);
 		m_ui->pssrLayout->setRowVisible(2, pro && upscaler == Configuration::PssrUpscaler::FSR);
+		m_ui->pssrLayout->setRowVisible(3, pro && upscaler == Configuration::PssrUpscaler::DLSS);
 	};
 	connect(m_ui->checkBox_pro, &QCheckBox::toggled, this, show_pssr);
 	connect(m_ui->comboBox_pssr_upscaler, &QComboBox::currentTextChanged, this, show_pssr);
@@ -334,6 +335,16 @@ void ConfigurationEditDialog::Init(const Configuration& info) {
 	m_ui->checkBox_pro->setChecked(info.pro_enabled);
 	ListInit(m_ui->comboBox_pssr_upscaler, info.pssr_upscaler);
 	m_ui->lineEdit_dlss_folder->setText(info.dlss_folder);
+	{
+		auto* preset = m_ui->comboBox_dlss_preset;
+		preset->clear();
+		preset->addItem(tr("Default (auto)"), 0);
+		for (int letter = 0; letter < 15; letter++) {
+			preset->addItem(QString(QChar('A' + letter)), letter + 1);
+		}
+		const int saved = qBound(0, info.dlss_preset, 15);
+		preset->setCurrentIndex(preset->findData(saved));
+	}
 	m_ui->lineEdit_fsr_folder->setText(info.fsr_folder);
 	m_ui->checkBox_amd_cpu->setChecked(info.amd_cpu_enabled);
 	m_ui->checkBox_guest_tsc->setChecked(info.guest_tsc_enabled);
@@ -587,6 +598,7 @@ static void UpdateInfo(Configuration& info, Ui::ConfigurationEditDialog& ui, boo
 	info.pssr_upscaler =
 	    TextToEnum<Configuration::PssrUpscaler>(ui.comboBox_pssr_upscaler->currentText());
 	info.dlss_folder               = ui.lineEdit_dlss_folder->text();
+	info.dlss_preset               = ui.comboBox_dlss_preset->currentData().toInt();
 	info.fsr_folder                = ui.lineEdit_fsr_folder->text();
 	info.amd_cpu_enabled           = ui.checkBox_amd_cpu->isChecked();
 	info.guest_tsc_enabled         = ui.checkBox_guest_tsc->isChecked();

@@ -1,9 +1,12 @@
 #include "common/threads.h"
 
+#include "common/parallelFor.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono> // IWYU pragma: keep
+#include <cpuinfo.h>
 #include <ctime>
 #include <memory>
 #include <thread>
@@ -195,6 +198,25 @@ void InitializeThreads() {
 #ifdef __linux__
 	GetCoreReservation();
 #endif
+}
+
+size_t ParallelThreads() {
+	static const size_t physical_cores = []() -> size_t {
+		return cpuinfo_initialize() ? cpuinfo_get_cores_count() : 0;
+	}();
+	size_t available = 0;
+#ifdef __linux__
+	// hardware_concurrency() ignores sched_getaffinity: read the mask so a reserved GPU core
+	// or an explicit taskset/cgroup allowance is respected.
+	cpu_set_t allowed {};
+	if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+		available = static_cast<size_t>(CPU_COUNT(&allowed));
+	}
+#endif
+	if (available == 0) {
+		available = std::thread::hardware_concurrency();
+	}
+	return ChooseParallelThreads(available, physical_cores);
 }
 
 void Thread::SleepMicro(uint32_t micros) {

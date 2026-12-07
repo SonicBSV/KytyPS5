@@ -203,6 +203,15 @@ sudo apt-get install --no-install-recommends \
   libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libwayland-dev wayland-protocols
 ```
 
+On Arch Linux / CachyOS:
+
+```bash
+sudo pacman -S --needed \
+  clang lld llvm ninja cmake git glslang python pkgconf qt6-base \
+  libx11 libxcursor libxext libxfixes libxi libxrandr libxss libxtst libxkbcommon \
+  alsa-lib libpulse systemd-libs dbus wayland wayland-protocols libdecor jsoncpp
+```
+
 Qt 6 (Concurrent, Network, and Widgets) is required for the launcher. Use your distribution's
 packages (`qt6-base-dev`) or an official Qt installation.
 
@@ -213,9 +222,23 @@ cmake -S . -B _Build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
   -DCMAKE_PREFIX_PATH="$Qt6_DIR"
 
-cmake --build _Build/linux --target launcher --parallel
+cmake --build _Build/linux --target launcher kyty_emulator --parallel
 cmake --install _Build/linux --prefix _Build/linux/install
 ```
+
+CMake presets wrap the same configure/build commands (`cmake --preset linux-release` and
+`cmake --build --preset linux-release --parallel`). To additionally tune instruction scheduling
+for the local CPU (`-mtune=native`) and enable ThinLTO while keeping the `x86-64-v3` ISA, use
+the `linux-native` preset (separate `_Build/linux-native` directory):
+
+```bash
+cmake --preset linux-native
+cmake --build --preset linux-native --parallel
+```
+
+See [docs/linux-fhd-dlss.md](docs/linux-fhd-dlss.md) for 1080p60 output, reporting FHD to
+4K-pinned games (`--video-out-fhd`), setting up the Linux DLSS model, Transparent Huge Pages,
+and per-game UFC 5/6 configs.
 
 The install step copies the Qt libraries and plugins next to the binaries, so
 `_Build/linux/install` runs without a matching system Qt installation. FFmpeg is linked statically

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -76,6 +77,15 @@ struct Creation {
 };
 
 inline constexpr uint32_t FIXED_FLAGS = Pssr::kReverseDepth | Pssr::kAutoExposure;
+
+// Preset K (11) is the first-generation transformer model. DLSS 4.5 presets L/M target FP8
+// tensor cores (Ada Lovelace and newer) and run 12-30% slower on Turing/Ampere.
+inline constexpr uint32_t PRESET_K = 11;
+
+// An explicit user preset (1..15 = A..O) always wins. When unset (0), NVIDIA Turing and
+// Ampere GPUs default to preset K; everything else keeps the model default (0).
+[[nodiscard]] uint32_t ResolvePreset(uint32_t configured, uint32_t vendor_id, uint32_t device_id,
+                                     std::string_view device_name);
 
 [[nodiscard]] bool                    Accepts(const Pssr::Request& request);
 [[nodiscard]] bool                    Takes(const Creation& creation, const Pssr::Request& request,

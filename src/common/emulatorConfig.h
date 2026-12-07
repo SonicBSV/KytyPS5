@@ -109,9 +109,11 @@ struct ConfigOptions {
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
 	uint32_t               trophy_duration_seconds     = 6;
-	bool                   perf_overlay_enabled            = false;
+	bool                   perf_overlay_enabled        = false;
 	bool                   playgo_hack_enabled         = false;
 	bool                   skip_notice_screen          = false;
+	// Report FHD (1080p) instead of 4K in VideoOut output status on sub-4K windows.
+	bool                   video_out_fhd_enabled       = false;
 	std::string            launch_activity;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	bool red_zone_protection_enabled = false;
@@ -194,6 +196,7 @@ bool TrophyEnabled();
 uint32_t GetTrophyDurationSeconds();
 bool PlayGoHackEnabled();
 bool SkipNoticeScreen();
+bool     VideoOutFhdEnabled();
 // Activity ID of the one-shot launchActivity game intent; empty sends none.
 const std::string& GetLaunchActivity();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

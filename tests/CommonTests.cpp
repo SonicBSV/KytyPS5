@@ -5,11 +5,13 @@
 #include "common/file.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/parallelFor.h"
 #include "common/platform/sysDbg.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 #ifdef __linux__
 #include <sched.h>
@@ -275,6 +278,47 @@ TEST(Thread, MutexIsRecursiveAndCondVarTimesOutOrWakes) {
 	}
 	mutex.Unlock();
 	signaller.join();
+}
+
+TEST(ParallelFor, UsesPhysicalCoresWithinTheAffinityAllowance) {
+	// i7-9700F: 8 physical cores, no SMT -> all 8 (or 7 while a GPU core is reserved).
+	EXPECT_EQ(Common::ChooseParallelThreads(8, 8), 8u);
+	EXPECT_EQ(Common::ChooseParallelThreads(7, 8), 7u);
+	// 8c/16t SMT: one worker per physical core, not per hardware thread.
+	EXPECT_EQ(Common::ChooseParallelThreads(16, 8), 8u);
+	EXPECT_EQ(Common::ChooseParallelThreads(14, 8), 8u);
+	// taskset/cgroup restricting to fewer CPUs than physical cores.
+	EXPECT_EQ(Common::ChooseParallelThreads(4, 8), 4u);
+	// Unknown topology keeps the conservative half-logical fallback.
+	EXPECT_EQ(Common::ChooseParallelThreads(8, 0), 4u);
+	EXPECT_EQ(Common::ChooseParallelThreads(1, 0), 1u);
+	EXPECT_EQ(Common::ChooseParallelThreads(0, 0), 1u);
+	EXPECT_EQ(Common::ChooseParallelThreads(1, 4), 1u);
+	EXPECT_GE(Common::ParallelThreads(), 1u);
+}
+
+TEST(ParallelFor, VisitsEveryIndexExactlyOnceIncludingDegenerateCounts) {
+	int calls = 0;
+	Common::ParallelFor(0, [&](size_t) { calls++; });
+	EXPECT_EQ(calls, 0);
+	Common::ParallelFor(1, [&](size_t i) {
+		EXPECT_EQ(i, 0u);
+		calls++;
+	});
+	EXPECT_EQ(calls, 1);
+
+	constexpr size_t              count = 257;
+	std::vector<std::atomic<int>> hits(count);
+	for (auto& hit: hits) {
+		hit.store(0, std::memory_order_relaxed);
+	}
+	Common::ParallelFor(count, [&](size_t i) {
+		ASSERT_LT(i, count);
+		hits[i].fetch_add(1, std::memory_order_relaxed);
+	});
+	for (size_t i = 0; i < count; i++) {
+		EXPECT_EQ(hits[i].load(std::memory_order_relaxed), 1) << i;
+	}
 }
 
 TEST(Thread, SleepsAtLeastTheRequestedTimeAndIdsAreUniquePerThread) {

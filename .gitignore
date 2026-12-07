@@ -7,3 +7,11 @@ _Build/
 cmake-build-debug/
 _PipelineCache/
 CMakeUserPresets.json
+
+# Proprietary upscaler SDK binaries (download locally; see packaging/download-dlss-linux.sh)
+libnvidia-ngx-dlss.so*
+nvngx_dlss.dll
+amd_fidelityfx_loader_vk.*
+amd_fidelityfx_upscaler_vk.*
+libamd_fidelityfx_loader_vk.*
+libamd_fidelityfx_upscaler_vk.*

@@ -48,6 +48,12 @@ function(clang_tidy_check target config headers dirs)
   endif()
 endfunction()
 
+# Optional host CPU tuning (keeps the portable x86-64-v3 ISA required by guest code).
+# Use -DKYTY_MTUNE=native (or skylake for Coffee Lake i7-9700F) on local Linux builds.
+set(KYTY_MTUNE "" CACHE STRING "Optional -mtune=<cpu> for Clang/GCC while keeping x86-64-v3")
+# Opt-in ThinLTO/LTO for Release Linux builds (checked against the active toolchain first).
+option(KYTY_ENABLE_LTO "Enable link-time optimization for Linux Release builds" OFF)
+
 macro(config_compiler_and_linker)
 
 set(KYTY_WARNINGS_ARE_ERRORS OFF)
@@ -106,6 +112,9 @@ elseif(CLANG OR GCC)
 		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -fno-exceptions -fdiagnostics-color=always -finput-charset=UTF-8 -fexec-charset=UTF-8 -static-libgcc -static-libstdc++ -g -fno-strict-aliasing -fno-omit-frame-pointer -Wall -Wno-unused-value -fmessage-length=0")
 	endif()
 	set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -march=x86-64-v3 -ffp-contract=off")
+	if(KYTY_MTUNE)
+		set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -mtune=${KYTY_MTUNE}")
+	endif()
 	
     if(KYTY_WARNINGS_ARE_ERRORS)
         #set(KYTY_CPP_FLAGS "${KYTY_CPP_FLAGS} -Werror")
@@ -123,5 +132,17 @@ endif()
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${KYTY_C_FLAGS}")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${KYTY_CPP_FLAGS}")
+
+if(KYTY_ENABLE_LTO AND LINUX)
+	include(CheckIPOSupported)
+	check_ipo_supported(RESULT KYTY_IPO_SUPPORTED OUTPUT KYTY_IPO_ERROR LANGUAGES C CXX)
+	if(KYTY_IPO_SUPPORTED)
+		set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+		set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+		message(STATUS "Kyty LTO enabled for Release/RelWithDebInfo")
+	else()
+		message(WARNING "KYTY_ENABLE_LTO is ON, but IPO is unsupported by this toolchain: ${KYTY_IPO_ERROR}")
+	endif()
+endif()
 
 endmacro()

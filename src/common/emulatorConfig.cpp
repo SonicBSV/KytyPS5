@@ -277,6 +277,10 @@ bool SkipNoticeScreen() {
 	return g_config->skip_notice_screen;
 }
 
+bool VideoOutFhdEnabled() {
+	return g_config->video_out_fhd_enabled;
+}
+
 const std::string& GetLaunchActivity() {
 	return g_config->launch_activity;
 }

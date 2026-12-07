@@ -44,6 +44,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -1017,15 +1018,42 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	                      source.backing.format != vk::Format::eD32SfloatS8Uint) ||
 	                     destination.backing.format != vk::Format::eR32Sfloat);
 	const auto rect = calc_final_scissor(hw.GetScreenViewport(), hw.GetScanModeControl(),
-	                                    {rendering.width, rendering.height}, 0);
+	                                     {rendering.width, rendering.height}, 0);
 	if (rect.right > rect.left && rect.bottom > rect.top) {
+		// Cached depth/color backings can be smaller than the scissor when dynamic resolution
+		// resizes targets. Clamp both the offset and the end to each view's mip extent, and
+		// skip the copy when nothing overlaps.
+		if (depth.desc.view_info.base_level >= source.backing.mip_levels ||
+		    depth.desc.view_info.base_layer >= source.backing.layers ||
+		    color.desc.view_info.base_level >= destination.backing.mip_levels ||
+		    color.desc.view_info.base_layer >= destination.backing.layers) {
+			return true;
+		}
+		const auto mip_size = [](const vk::Extent3D& extent, uint32_t level) {
+			return std::pair {static_cast<int>(std::max(extent.width >> level, 1u)),
+			                  static_cast<int>(std::max(extent.height >> level, 1u))};
+		};
+		const auto [depth_w, depth_h] =
+		    mip_size(source.backing.extent, depth.desc.view_info.base_level);
+		const auto [color_w, color_h] =
+		    mip_size(destination.backing.extent, color.desc.view_info.base_level);
+		const int bound_right  = std::min(depth_w, color_w);
+		const int bound_bottom = std::min(depth_h, color_h);
+		const int left         = std::clamp(rect.left, 0, bound_right);
+		const int top          = std::clamp(rect.top, 0, bound_bottom);
+		const int right        = std::clamp(rect.right, left, bound_right);
+		const int bottom       = std::clamp(rect.bottom, top, bound_bottom);
+		if (right == left || bottom == top) {
+			return true;
+		}
 		const vk::ImageCopy region {
 		    {vk::ImageAspectFlagBits::eDepth, depth.desc.view_info.base_level,
-		     depth.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
+		     depth.desc.view_info.base_layer, 1},
+		    {left, top, 0},
 		    {vk::ImageAspectFlagBits::eColor, color.desc.view_info.base_level,
-		     color.desc.view_info.base_layer, 1}, {rect.left, rect.top, 0},
-		    {static_cast<uint32_t>(rect.right - rect.left),
-		     static_cast<uint32_t>(rect.bottom - rect.top), 1}};
+		     color.desc.view_info.base_layer, 1},
+		    {left, top, 0},
+		    {static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top), 1}};
 		buffer.EndRendering();
 		const auto command = buffer.Handle();
 		source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,

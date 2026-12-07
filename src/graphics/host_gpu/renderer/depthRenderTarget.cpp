@@ -350,9 +350,28 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	buffer.EndRendering();
 	const auto command = buffer.Handle();
 
-	const ImageSubresourceRange range {read_desc.view_info.base_level, 1,
-	                                  read_desc.view_info.base_layer,
-	                                  read_desc.view_info.layer_count};
+	const auto base_level = read_desc.view_info.base_level;
+	const auto base_layer = read_desc.view_info.base_layer;
+	if (base_level >= source.backing.mip_levels || base_level >= destination.backing.mip_levels ||
+	    base_layer >= source.backing.layers || base_layer >= destination.backing.layers) {
+		return true;
+	}
+	// Force-dirty read/write targets can be backed by cache images of different sizes when the
+	// guest resizes its depth targets (dynamic resolution). Clamp both the layer range and the
+	// mip extent to the smaller backing so vkCmdCopyImage never leaves either image.
+	const uint32_t layer_count =
+	    std::min({read_desc.view_info.layer_count, source.backing.layers - base_layer,
+	              destination.backing.layers - base_layer});
+	if (layer_count == 0) {
+		return true;
+	}
+	const ImageSubresourceRange range {base_level, 1, base_layer, layer_count};
+	const vk::Extent3D          copy_extent {
+	    std::min(std::max(source.backing.extent.width >> base_level, 1u),
+	             std::max(destination.backing.extent.width >> base_level, 1u)),
+	    std::min(std::max(source.backing.extent.height >> base_level, 1u),
+	             std::max(destination.backing.extent.height >> base_level, 1u)),
+	    1u};
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
 	               range, command);
 	destination.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
@@ -368,7 +387,7 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 		region.srcSubresource = {aspect, range.base_level, range.base_layer,
 		                         range.layer_count};
 		region.dstSubresource = region.srcSubresource;
-		region.extent = write_desc.info.extent;
+		region.extent         = copy_extent;
 	}
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
 	                  destination.backing.image, vk::ImageLayout::eTransferDstOptimal,

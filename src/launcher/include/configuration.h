@@ -159,6 +159,7 @@ public:
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
 	QString                dlss_folder;
+	int                    dlss_preset = 0; // 0 is auto/model default, 1..15 is A..O
 	QString                fsr_folder;
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
@@ -214,6 +215,7 @@ public:
 		pro_enabled                 = other.pro_enabled;
 		pssr_upscaler               = other.pssr_upscaler;
 		dlss_folder                 = other.dlss_folder;
+		dlss_preset                  = other.dlss_preset;
 		fsr_folder                  = other.fsr_folder;
 		amd_cpu_enabled             = other.amd_cpu_enabled;
 		guest_tsc_enabled           = other.guest_tsc_enabled;

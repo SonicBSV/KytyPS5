@@ -803,14 +803,12 @@ add_executable(dlss_tests EXCLUDE_FROM_ALL
 target_link_libraries(dlss_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
 target_include_directories(dlss_tests PRIVATE ${inc_headers})
 
-if (WIN32)
-	add_executable(fsr_tests EXCLUDE_FROM_ALL
-		"${KYTY_TESTS_DIR}/FsrTests.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp")
-	target_link_libraries(fsr_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
-	target_include_directories(fsr_tests PRIVATE ${inc_headers})
-endif()
+add_executable(fsr_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/FsrTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp")
+target_link_libraries(fsr_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
+target_include_directories(fsr_tests PRIVATE ${inc_headers})
 
 add_executable(psml_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PsmlTests.cpp"
@@ -887,6 +885,8 @@ if(BUILD_TESTING)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
+	add_test(NAME dlss COMMAND $<TARGET_FILE:dlss_tests>)
+	add_test(NAME fsr COMMAND $<TARGET_FILE:fsr_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
@@ -1012,6 +1012,8 @@ if(BUILD_TESTING)
 		playgo_tests
 		vr_tracker2_tests
 		user_service_tests
+		dlss_tests
+		fsr_tests
 	)
 endif()
 

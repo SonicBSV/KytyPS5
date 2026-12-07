@@ -469,6 +469,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!fsr || !add(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceShaderFloat8FeaturesEXT>();
 	}
+	// Optional extensions appended by OpenXR and NGX/DLSS. NGX's static list still names
+	// the legacy NVX_* imports, which some drivers advertise but reject in vkCreateDevice.
+	const auto optional_extensions_start = device_extensions.size();
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 	Dlss::AppendExtensions(device_extensions, available_extensions, true);
 	physical_device.getFeatures2(&supported2);
@@ -702,9 +705,47 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
 	}
 
+	for (const char* ext: device_extensions) {
+		LOGF("Vulkan device extension: %s\n", ext);
+	}
 	vk::Device device = nullptr;
-	RequireVulkanSuccess(physical_device.createDevice(&create.get(), nullptr, &device),
-	                     "vkCreateDevice");
+	vk::Result result = physical_device.createDevice(&create.get(), nullptr, &device);
+	if (result != vk::Result::eSuccess && device_extensions.size() > optional_extensions_start) {
+		device = nullptr;
+		const std::vector<const char*> optional(
+		    device_extensions.begin() + optional_extensions_start, device_extensions.end());
+		auto& info = create.get();
+		device_extensions.resize(optional_extensions_start);
+		info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
+		info.ppEnabledExtensionNames = device_extensions.data();
+		result = physical_device.createDevice(&create.get(), nullptr, &device);
+		// Only probe individual optional extensions when the base device itself is valid.
+		if (result == vk::Result::eSuccess && device != nullptr) {
+			for (const char* ext: optional) {
+				device_extensions.push_back(ext);
+				info.enabledExtensionCount   = static_cast<uint32_t>(device_extensions.size());
+				info.ppEnabledExtensionNames = device_extensions.data();
+				vk::Device probe             = nullptr;
+				if (physical_device.createDevice(&create.get(), nullptr, &probe) ==
+				        vk::Result::eSuccess &&
+				    probe != nullptr) {
+					device.destroy(nullptr);
+					device = probe;
+				} else {
+					Log::WriteToConsoleAndLog(
+					    fmt::format("WARNING: vkCreateDevice rejected optional extension {}; "
+					                "continuing without it.\n",
+					                ext));
+					device_extensions.pop_back();
+				}
+			}
+			Log::WriteToConsoleAndLog(
+			    fmt::format("WARNING: vkCreateDevice rejected the full optional extension set; "
+			                "continuing with {} of {} optional extension(s).\n",
+			                device_extensions.size() - optional_extensions_start, optional.size()));
+		}
+	}
+	RequireVulkanSuccess(result, "vkCreateDevice");
 	return device;
 }
 
@@ -888,6 +929,9 @@ void WindowContext::CreateVulkan() {
 	VulkanGetExtensions(r);
 	Vr::OpenXrAppendExtensions(r.required_extensions, r.available_extensions, false);
 	Dlss::AppendExtensions(r.required_extensions, r.available_extensions, false);
+	for (const char* ext: r.required_extensions) {
+		LOGF("Vulkan instance extension: %s\n", ext);
+	}
 	VulkanCheckInstanceVersion();
 
 	const vk::ApplicationInfo app_info {.pApplicationName   = "Kyty",
@@ -1014,6 +1058,24 @@ void WindowContext::CreateVulkan() {
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
+	}
+	{
+		uint64_t vram = 0;
+		for (uint32_t i = 0; i < graphic_ctx.physical_device_memory_properties.memoryHeapCount;
+		     i++) {
+			const auto& heap = graphic_ctx.physical_device_memory_properties.memoryHeaps[i];
+			if (static_cast<bool>(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+				vram += heap.size;
+			}
+		}
+		LOGF("Vulkan device-local heap: %llu MiB\n",
+		     static_cast<unsigned long long>(vram / (1024 * 1024)));
+		if (vram != 0 && vram <= 8ull * 1024 * 1024 * 1024 &&
+		    (Config::GetScreenWidth() > 2560 || Config::GetScreenHeight() > 1440)) {
+			Log::WriteToConsoleAndLog(
+			    "WARNING: output resolution exceeds 1440p on an 8 GiB GPU; expect VRAM pressure "
+			    "and a wasted downscale pass. Use 1920x1080 with --video-out-fhd.\n");
+		}
 	}
 
 	render_context = std::make_unique<RenderContext>(graphic_ctx);

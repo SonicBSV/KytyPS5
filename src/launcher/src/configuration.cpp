@@ -65,6 +65,7 @@ QVariantMap Configuration::GameSettings() const {
 	KYTY_CFG_SET(pro_enabled);
 	KYTY_CFG_SET(pssr_upscaler);
 	KYTY_CFG_SET(dlss_folder);
+	KYTY_CFG_SET(dlss_preset);
 	KYTY_CFG_SET(fsr_folder);
 	KYTY_CFG_SET(amd_cpu_enabled);
 	KYTY_CFG_SET(guest_tsc_enabled);
@@ -134,6 +135,10 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	KYTY_CFG_GET(guest_tsc_enabled);
 	KYTY_CFG_GET(pssr_upscaler);
 	KYTY_CFG_GET(dlss_folder);
+	dlss_preset = s.value("dlss_preset", dlss_preset).toInt();
+	if (dlss_preset < 0 || dlss_preset > 15) {
+		dlss_preset = 0;
+	}
 	KYTY_CFG_GET(fsr_folder);
 	pro_enabled     = s.value("pro_enabled", false).toBool();
 	amd_cpu_enabled = s.value("amd_cpu_enabled", false).toBool();
@@ -202,6 +207,9 @@ bool Configuration::SetGameSettings(const QJsonObject& settings, QString& error)
 	}
 	if (flush_draws < 0) {
 		return fail(tr("Draws per GPU submit must be 0 or greater."));
+	}
+	if (dlss_preset < 0 || dlss_preset > 15) {
+		return fail(tr("DLSS preset must be 0 (auto) or 1-15 (A-O)."));
 	}
 	if (trophy_duration_seconds < 5 || trophy_duration_seconds > 10) {
 		return fail(tr("Trophy notification duration must be between 5 and 10 seconds."));

@@ -257,6 +257,25 @@ TEST(DlssTest, CreationSetsTheModeAndFlags) {
 	EXPECT_EQ(values["DLSS.Feature.Create.Flags"], Value((1 << 0) | (1 << 1)));
 }
 
+TEST(DlssTest, ResolvePresetDefaultsTuringAndAmpereToKAndHonorsExplicitChoice) {
+	// Explicit user choice always wins, even on pre-FP8 cards.
+	EXPECT_EQ(Dlss::ResolvePreset(12, 0x10deu, 0x1e82u, "NVIDIA GeForce RTX 2080 SUPER"), 12u);
+	EXPECT_EQ(Dlss::ResolvePreset(4, 0x10deu, 0x2684u, "NVIDIA GeForce RTX 4090"), 4u);
+
+	// Unset (0) picks preset K on Turing/Ampere by name or by PCI device ID.
+	EXPECT_EQ(Dlss::ResolvePreset(0, 0x10deu, 0x1e82u, "NVIDIA GeForce RTX 2080 SUPER"),
+	          Dlss::PRESET_K);
+	EXPECT_EQ(Dlss::ResolvePreset(0, 0x10deu, 0x1e82u, "NVIDIA Device"), Dlss::PRESET_K);
+	EXPECT_EQ(Dlss::ResolvePreset(0, 0x10deu, 0x2206u, "NVIDIA GeForce RTX 3080"), Dlss::PRESET_K);
+	EXPECT_EQ(Dlss::ResolvePreset(0, 0x10deu, 0x2182u, "NVIDIA GeForce GTX 1660 SUPER"),
+	          Dlss::PRESET_K);
+
+	// Ada/Blackwell, older NVIDIA and non-NVIDIA keep the model default.
+	EXPECT_EQ(Dlss::ResolvePreset(0, 0x10deu, 0x2684u, "NVIDIA GeForce RTX 4090"), 0u);
+	EXPECT_EQ(Dlss::ResolvePreset(0, 0x10deu, 0x1b80u, "NVIDIA GeForce GTX 1080"), 0u);
+	EXPECT_EQ(Dlss::ResolvePreset(0, 0x1002u, 0x744cu, "AMD Radeon RX 7700 XT"), 0u);
+}
+
 TEST(DlssTest, EvaluationPassesTheRequest) {
 	auto request            = TemporalRequest();
 	request.width           = 1600;

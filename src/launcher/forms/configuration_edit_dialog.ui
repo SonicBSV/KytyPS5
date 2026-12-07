@@ -316,8 +316,18 @@
               </item>
               <item row="2" column="1">
                <widget class="MandatoryLineEdit" name="lineEdit_fsr_folder">
-                <property name="toolTip"><string>Folder with amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll (AMD FidelityFX SDK 2.4 or later)</string></property>
+                <property name="toolTip"><string>Folder with amd_fidelityfx_loader_vk.dll (Windows) or libamd_fidelityfx_loader_vk.so (Linux) and the upscaler provider (AMD FidelityFX SDK 2.4 or later)</string></property>
                 <property name="clearButtonEnabled"><bool>true</bool></property>
+               </widget>
+              </item>
+              <item row="3" column="0">
+               <widget class="QLabel" name="label_dlss_preset">
+                <property name="text"><string>DLSS preset:</string></property>
+               </widget>
+              </item>
+              <item row="3" column="1">
+               <widget class="QComboBox" name="comboBox_dlss_preset">
+                <property name="toolTip"><string>DLSS model preset. Default uses preset K on RTX 20/30 cards (Turing/Ampere have no FP8 tensor cores, so presets L/M are 12-30% slower) and the model's own choice elsewhere.</string></property>
                </widget>
               </item>
              </layout>

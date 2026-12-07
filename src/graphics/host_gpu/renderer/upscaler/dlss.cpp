@@ -65,9 +65,29 @@ Api               g_api {};
 VkDevice          g_device       = nullptr;
 Parameter*        g_capabilities = nullptr;
 Parameter*        g_parameters   = nullptr;
+uint32_t          g_vendor_id    = 0;
+uint32_t          g_device_id    = 0;
+std::string       g_device_name;
+bool              g_preset_logged = false;
 
 bool Succeeded(Result result) {
 	return (static_cast<uint32_t>(result) & 0xfff00000u) != 0xbad00000u;
+}
+
+bool LacksFp8TensorCores(uint32_t vendor_id, uint32_t device_id, std::string_view name) {
+	if (vendor_id != 0x10deu) { // NVIDIA
+		return false;
+	}
+	if (name.find("RTX 20") != std::string_view::npos ||
+	    name.find("GTX 16") != std::string_view::npos ||
+	    name.find("RTX 30") != std::string_view::npos ||
+	    name.find("TITAN RTX") != std::string_view::npos) {
+		return true;
+	}
+	// Fallback by PCI device ID for names without a marketing string:
+	// Turing TU1xx spans 0x1e00..0x21ff (RTX 2080 Super = 0x1e82), Ampere GA10x 0x2200..0x25ff.
+	return (device_id >= 0x1e00u && device_id <= 0x21ffu) ||
+	       (device_id >= 0x2200u && device_id <= 0x25ffu);
 }
 
 void Warn(std::string_view text) {
@@ -91,8 +111,11 @@ void OpenCore() {
 }
 
 void CloseCore() {
-	SDL_UnloadObject(g_module);
-	g_module = nullptr;
+	if (g_module != nullptr) {
+		SDL_UnloadObject(g_module);
+		g_module = nullptr;
+	}
+	g_api = {};
 }
 
 template <typename Function>
@@ -230,7 +253,13 @@ void Load() {
 	}
 	OpenCore();
 	if (g_module == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		Warn("the NVIDIA driver has no NGX library");
+#else
+		Warn(fmt::format("libnvidia-ngx.so.1 could not be loaded ({}); install the NVIDIA NGX "
+		                 "runtime (nvidia-utils / libnvidia-ngx1)",
+		                 SDL_GetError()));
+#endif
 		return;
 	}
 	if (!Bind(g_api.required_extensions, "NVSDK_NGX_VULKAN_RequiredExtensions") ||
@@ -272,6 +301,12 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	if (g_module == nullptr) {
 		return;
 	}
+	const auto& props    = graphics.physical_device_properties;
+	g_vendor_id          = props.vendorID;
+	g_device_id          = props.deviceID;
+	const auto& raw_name = props.deviceName;
+	g_device_name.assign(raw_name.begin(), std::find(raw_name.begin(), raw_name.end(), '\0'));
+	g_preset_logged = false;
 	// Static, since NGX may keep these pointers.
 	static const std::wstring      path = Config::GetDlssFolder().wstring();
 	static const wchar_t* const    paths[] {path.c_str()};
@@ -290,13 +325,24 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 	g_device      = static_cast<VkDevice>(graphics.device);
 	int available = 0;
 	int status    = 0;
-	if (!Succeeded(g_api.capabilities(&g_capabilities)) ||
-	    !Succeeded(g_capabilities->Get("SuperSampling.Available", &available)) || available == 0) {
-		if (g_capabilities != nullptr) {
-			(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
-		}
-		Warn(fmt::format("super resolution is unavailable (0x{:08x}); check the model in {}",
-		                 static_cast<uint32_t>(status), folder));
+	if (!Succeeded(g_api.capabilities(&g_capabilities))) {
+		Warn("NVSDK_NGX_VULKAN_GetCapabilityParameters failed");
+		Shutdown();
+		return;
+	}
+	const bool queried = Succeeded(g_capabilities->Get("SuperSampling.Available", &available));
+	if (!queried || available == 0) {
+		(void)g_capabilities->Get("SuperSampling.FeatureInitResult", &status);
+		LOGF("DLSS: SuperSampling.Available query %s, value %d, FeatureInitResult 0x%08x\n",
+		     queried ? "ok" : "failed", available, static_cast<uint32_t>(status));
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		constexpr const char* model_name = "nvngx_dlss.dll";
+#else
+		constexpr const char* model_name = "libnvidia-ngx-dlss.so.*";
+#endif
+		Warn(fmt::format("super resolution is unavailable (0x{:08x}); check the {} model in {} "
+		                 "and the Vulkan extension log above",
+		                 static_cast<uint32_t>(status), model_name, folder));
 		Shutdown();
 		return;
 	}
@@ -322,6 +368,10 @@ void Shutdown() {
 		g_api.shutdown(g_device, &in_use);
 		g_device = nullptr;
 	}
+	g_vendor_id = 0;
+	g_device_id = 0;
+	g_device_name.clear();
+	g_preset_logged = false;
 	CloseCore();
 }
 
@@ -329,8 +379,29 @@ Parameter* Capabilities() {
 	return g_capabilities;
 }
 
+uint32_t ResolvePreset(uint32_t configured, uint32_t vendor_id, uint32_t device_id,
+                       std::string_view device_name) {
+	if (configured != 0) {
+		return configured;
+	}
+	return LacksFp8TensorCores(vendor_id, device_id, device_name) ? PRESET_K : 0u;
+}
+
 Feature* CreateFeature(vk::CommandBuffer command, const Creation& creation) {
-	SetCreation(*g_parameters, creation, Config::GetDlssPreset());
+	const auto configured = Config::GetDlssPreset();
+	const auto preset     = ResolvePreset(configured, g_vendor_id, g_device_id, g_device_name);
+	if (!g_preset_logged) {
+		g_preset_logged = true;
+		if (configured == 0 && preset == PRESET_K) {
+			Log::WriteToConsoleAndLog(
+			    "DLSS: Turing/Ampere GPU without FP8 tensor cores; defaulting to preset K "
+			    "(presets L/M are 12-30% slower here). Set --dlss-preset to override.\n");
+		} else if (preset != 0) {
+			Log::WriteToConsoleAndLog(fmt::format("DLSS: using preset {} (1 = A)\n",
+			                                      static_cast<char>('A' + preset - 1)));
+		}
+	}
+	SetCreation(*g_parameters, creation, preset);
 	Feature* feature = nullptr;
 	if (const auto result = g_api.create(g_device, static_cast<VkCommandBuffer>(command),
 	                                     SUPER_SAMPLING, g_parameters, &feature);

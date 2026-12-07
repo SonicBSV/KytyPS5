@@ -1,0 +1,59 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "linux-release",
+      "displayName": "Linux Release (Clang + Ninja)",
+      "description": "Portable x86-64-v3 Release build with the Qt launcher.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/_Build/linux",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "linux-native",
+      "displayName": "Linux Release tuned for this CPU (e.g. i7-9700F)",
+      "description": "Adds -mtune=native and ThinLTO on top of x86-64-v3; uses its own build dir.",
+      "inherits": "linux-release",
+      "binaryDir": "${sourceDir}/_Build/linux-native",
+      "cacheVariables": {
+        "KYTY_MTUNE": "native",
+        "KYTY_ENABLE_LTO": "ON"
+      }
+    },
+    {
+      "name": "linux-core-native",
+      "displayName": "Linux CLI emulator only, tuned for this CPU (no Qt)",
+      "inherits": "linux-native",
+      "binaryDir": "${sourceDir}/_Build/linux-core-native",
+      "cacheVariables": {
+        "KYTY_BUILD_LAUNCHER": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release",
+      "targets": ["launcher", "kyty_emulator"]
+    },
+    {
+      "name": "linux-native",
+      "configurePreset": "linux-native",
+      "targets": ["launcher", "kyty_emulator"]
+    },
+    {
+      "name": "linux-core-native",
+      "configurePreset": "linux-core-native",
+      "targets": ["kyty_emulator"]
+    }
+  ]
+}

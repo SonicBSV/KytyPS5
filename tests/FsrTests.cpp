@@ -2,12 +2,20 @@
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 
-#include <api/include/vk/ffx_api_vk.h>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <optional>
 #include <tuple>
+
+// AMD's headers declare the DLL exports for Windows only (same guard as fsr.cpp).
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+#define __declspec(attribute)
+#endif
+#include <api/include/vk/ffx_api_vk.h>
 #include <upscalers/include/ffx_upscale.h>
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+#undef __declspec
+#endif
 
 namespace {
 
