@@ -38,6 +38,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -468,10 +469,13 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
 		              buffer.Handle());
-		const auto extent       = target.Extent();
-		state.width             = std::min(state.width, extent.width);
-		state.height            = std::min(state.height, extent.height);
-		state.num_layers        = std::min(state.num_layers, view.layer_count);
+		// Overlapping cache backings can lag a dynamic-resolution resize; never rasterize
+		// past the host view's mip extent.
+		const auto extent      = target.Extent();
+		const auto host_extent = image.info.MipExtent(view.base_level);
+		state.width            = std::min({state.width, extent.width, host_extent.width});
+		state.height           = std::min({state.height, extent.height, host_extent.height});
+		state.num_layers       = std::min(state.num_layers, view.layer_count);
 		state.num_color_attachments = std::max(state.num_color_attachments, target.target_slot + 1);
 		auto& attachment            = state.color_attachments[target.target_slot];
 		attachment.image_view   = image_view;
@@ -534,9 +538,27 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
 		              buffer.Handle());
-		state.width               = std::min(state.width, depth.desc.info.extent.width);
-		state.height              = std::min(state.height, depth.desc.info.extent.height);
-		state.num_layers          = std::min(state.num_layers, view.layer_count);
+		// Depth overlap can keep a smaller dynamic-resolution backing at the same address
+		// while desc.info.extent describes the new guest size. Bound renderArea and the
+		// scissor clamp by the actual host view mip (NVIDIA faults ZT past its width).
+		const auto host_extent = image.info.MipExtent(view.base_level);
+		if (host_extent.width < depth.desc.info.extent.width ||
+		    host_extent.height < depth.desc.info.extent.height) {
+			static std::atomic<uint32_t> logged = 0;
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "Render: clamp depth target {}x{} to host view {}x{} (mip={} layer={}+{} "
+				    "image={}x{} levels={} guest_addr=0x{:x} image_addr=0x{:x})\n",
+				    depth.desc.info.extent.width, depth.desc.info.extent.height,
+				    host_extent.width, host_extent.height, view.base_level, view.base_layer,
+				    view.layer_count, image.info.extent.width, image.info.extent.height,
+				    image.info.resources.levels, depth.desc.info.data.address,
+				    image.info.data.address));
+			}
+		}
+		state.width      = std::min({state.width, depth.desc.info.extent.width, host_extent.width});
+		state.height     = std::min({state.height, depth.desc.info.extent.height, host_extent.height});
+		state.num_layers = std::min(state.num_layers, view.layer_count);
 		auto&      attachment     = state.depth_stencil_attachment;
 		attachment.image_view     = image_view;
 		attachment.image_layout   = layout;

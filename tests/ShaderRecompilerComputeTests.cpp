@@ -8998,6 +8998,55 @@ public:
                       std::vector<u32>(2, std::bit_cast<u32>(0.75f)),
               "a depth-to-storage conversion dropped the pending HTile clear");
 
+      // Dynamic resolution can narrow DB_DEPTH_SIZE while DB_DEPTH_PITCH and height keep the
+      // full-size layout. The cache retains the smaller depth image at the same address, so draw
+      // bounds must follow the host view rather than the wider guest descriptor (NVIDIA ZT fault).
+      constexpr uint64_t resize_depth_address = base + 0x2c00000;
+      constexpr vk::Extent2D resize_full{1280, 452};
+      constexpr vk::Extent2D resize_small{808, 452};
+      constexpr uint64_t resize_slice_size =
+          resize_full.width * resize_full.height * sizeof(float);
+      auto make_resize_depth = [&](vk::Extent2D extent) {
+        auto desc = MakeLinearDesc(
+            resize_depth_address, resize_slice_size, vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {extent.width, extent.height, 1}, 1, sizeof(float), 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.pitch = resize_full.width;
+        desc.info.mip_layout[0] = {0, resize_slice_size, resize_full.width, resize_full.height};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      DrawTargets resize_targets{};
+      auto &resize_depth = resize_targets.depth;
+      resize_depth.desc = make_resize_depth(resize_small);
+      resize_depth.image_id = texture_cache.FindImage(resize_depth.desc);
+      (void)texture_cache.FindDepthTarget(resize_depth.image_id, resize_depth.desc);
+      texture_cache.MarkGpuWritten(resize_depth.image_id);
+      const auto small_depth_image = resize_depth.image_id;
+      resize_depth.desc = make_resize_depth(resize_full);
+      resize_depth.image_id = texture_cache.FindImage(resize_depth.desc);
+      const auto &resize_owner = texture_cache.GetImage(resize_depth.image_id);
+      Require(name, "dynamic-resolution depth backing",
+              resize_depth.image_id == small_depth_image &&
+                  resize_owner.info.extent.width == resize_small.width &&
+                  resize_owner.info.extent.height == resize_small.height,
+              "fixture did not retain the smaller depth backing at the resized address");
+      RenderExecutorTestAccess::BindRenderTarget(context.GetRenderExecutor(),
+                                                 resize_depth.image_id);
+      RenderExecutorTestAccess::PrepareGraphicsBindings(
+          context.GetRenderExecutor(), std::span<PreparedBindings *const>{}, resize_targets);
+      const auto resize_rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+          context.GetRenderExecutor(), scheduler.Current(), resize_targets.colors, 0,
+          resize_depth);
+      RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
+      Require(name, "dynamic-resolution depth render bounds",
+              resize_depth.desc.info.extent.width == resize_full.width &&
+                  resize_rendering.width == resize_small.width &&
+                  resize_rendering.height == resize_small.height,
+              "depth rendering bounds exceeded the cached host view extent");
+
       constexpr uint64_t stencil_only_htile_address = base + 0x2b11000;
       auto stencil_only = MakeLinearDesc(
           base + 0x2b10000, 2, vk::Format::eS8Uint, Prospero::BufferFormat::k8UInt,
