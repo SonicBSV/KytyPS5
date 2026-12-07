@@ -2168,6 +2168,57 @@ void TestDisabledDebugBranches() {
   }
 }
 
+void TestDirectBranchPastDisabledDebugHelper() {
+  using namespace ShaderRecompiler;
+  // Captured PPSA23566 CS_71576779c438bc01 layout: s_cbranch_cdbgsys_or_user skips
+  // to an unmarked debug helper after s_endpgm, while s_cbranch_scc0 targets a live
+  // BVH block beyond that helper. The live block branches back into the main body
+  // and is followed only by zero alignment padding, without a second s_endpgm.
+  constexpr auto Simm = [](uint32_t from_word, uint32_t to_word) {
+    return static_cast<uint32_t>(static_cast<int32_t>(to_word) -
+                                 static_cast<int32_t>(from_word + 1u));
+  };
+  std::array<uint32_t, 16> shader{};
+  shader[0]  = EncodeSopp(0x19, Simm(0, 6));  // s_cbranch_cdbgsys_or_user 0x18
+  shader[1]  = EncodeVop1(0x01, 1, 129);      // v_mov_b32 v1, 1
+  shader[2]  = EncodeSopp(0x04, Simm(2, 8));  // s_cbranch_scc0 0x20
+  shader[3]  = EncodeMubuf0(0x1c, 0, false);  // buffer_store_dword v1
+  shader[4]  = EncodeMubuf1(1, 0, 0);
+  shader[5]  = EncodeSopp(0x01);              // s_endpgm
+  shader[6]  = EncodeVop1(0x01, 1, 135);      // debug helper: v_mov_b32 v1, 7
+  shader[7]  = EncodeSopp(0x02, Simm(7, 1));  // s_branch 0x04
+  shader[8]  = EncodeVop1(0x01, 1, 131);      // live cold block: v_mov_b32 v1, 3
+  shader[9]  = EncodeVop1(0x01, 2, 132);      // v_mov_b32 v2, 4
+  shader[10] = EncodeSopp(0x02, Simm(10, 3)); // s_branch 0x0c; words 11..15 pad with zero
+
+  Decoder::Program decoded;
+  Decoder::DecodeProgram(shader, decoded);
+  Check(decoded.instructions.size() == 10u &&
+            decoded.instructions.back().pc == 0x28u &&
+            decoded.instructions.back().opcode == Decoder::Opcode::S_BRANCH &&
+            decoded.instructions.back().branch_target == 0x0cu,
+        "post-ENDPGM direct target or zero alignment tail decoded incorrectly");
+
+  auto graph              = CFG::BuildGraph(decoded);
+  const auto *cold_block  = graph.FindBlockByPc(0x20u);
+  const auto *store_block = graph.FindBlockByPc(0x0cu);
+  Check(graph.blocks.size() == 4u && graph.FindBlockByPc(0x18u) == nullptr &&
+            cold_block != nullptr && store_block != nullptr &&
+            cold_block->terminator.kind == CFG::TerminatorKind::Branch &&
+            cold_block->terminator.true_block == store_block->id,
+        "disabled debug helper hid a live post-ENDPGM block or its back branch");
+
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.dump_ir = true;
+  auto result = RecompileForTest(shader, options);
+  Check(result.decoded_dump.find(" 0x00000020") != std::string::npos &&
+            result.decoded_dump.find("unsupported") == std::string::npos &&
+            result.ir_dump.find("StoreBufferU32") != std::string::npos,
+        "post-ENDPGM cold block lost the main-path buffer store");
+  CheckSpirvBinaryValidates(result.spirv);
+  CheckSpirvPhiParents(result.spirv);
+}
+
 void TestOrderedPsDoneEndsProgram() {
   using namespace ShaderRecompiler;
   // Captured PPSA05366 POPS pixel shaders end in s_endpgm_ordered_ps_done, padded to 16 bytes.
@@ -13798,6 +13849,7 @@ int main() {
   TestNewShaderRecompilerBufferAtomicsGuardedByBounds();
   TestCapturedBufferAtomicsX2();
   TestDisabledDebugBranches();
+  TestDirectBranchPastDisabledDebugHelper();
   TestOrderedPsDoneEndsProgram();
   TestNewShaderRecompilerPixelImageSampleLodSelection();
   TestNewShaderRecompilerBranchConditionForms();

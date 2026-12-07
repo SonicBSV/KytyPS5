@@ -393,7 +393,24 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 	program.has_swap_pc = false;
 
 	std::vector<bool> branch_targets;
+	bool              seen_endpgm        = false;
+	const auto        has_forward_target = [&](uint32_t from_word) {
+		return from_word < branch_targets.size() &&
+		       std::find(branch_targets.begin() + from_word, branch_targets.end(), true) !=
+		           branch_targets.end();
+	};
 	for (uint32_t word_index = 0; word_index < code.size();) {
+		// A cold region past an earlier S_ENDPGM can end with a branch back into the
+		// main body followed only by zero alignment padding instead of another S_ENDPGM.
+		if (seen_endpgm && !program.instructions.empty() &&
+		    (program.instructions.back().opcode == Opcode::S_BRANCH ||
+		     program.instructions.back().opcode == Opcode::S_SETPC_B64 ||
+		     program.instructions.back().opcode == Opcode::S_SWAPPC_B64) &&
+		    std::ranges::all_of(code.subspan(word_index),
+		                        [](uint32_t word) { return word == 0u; })) {
+			return;
+		}
+
 		program.instructions.emplace_back();
 		DecodeInstruction(code, word_index, program.instructions.back());
 
@@ -403,14 +420,19 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 
 		if (IsDirectBranch(inst.opcode)) {
 			const auto target_index = inst.branch_target / sizeof(uint32_t);
-			if (branch_targets.empty()) {
-				branch_targets.resize(code.size());
+			if (target_index < code.size()) {
+				if (branch_targets.empty()) {
+					branch_targets.resize(code.size());
+				}
+				branch_targets[target_index] = true;
 			}
-			branch_targets[target_index] = true;
 		}
-		if (inst.opcode == Opcode::S_ENDPGM &&
-		    (word_index >= code.size() || branch_targets.empty() || !branch_targets[word_index])) {
-			return;
+		if (inst.opcode == Opcode::S_ENDPGM) {
+			seen_endpgm = true;
+			// Disabled debug helpers may sit between S_ENDPGM and a later direct target.
+			if (!has_forward_target(word_index)) {
+				return;
+			}
 		}
 	}
 
