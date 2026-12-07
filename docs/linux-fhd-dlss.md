@@ -14,9 +14,22 @@ to its own `_Build/linux-native` directory so it never mixes objects with `_Buil
 git submodule update --init --recursive
 cmake --preset linux-native
 cmake --build --preset linux-native --parallel
-# Optional: bundle Qt plugins/libs into _Build/linux-native/install
-cmake --install _Build/linux-native --prefix _Build/linux-native/install
+# Collect launcher + kyty_emulator + kyty_updater + assets + Qt libs/plugins into ONE folder
+# (the preset sets CMAKE_INSTALL_PREFIX to _Build/linux-native/install, not /usr/local):
+cmake --install _Build/linux-native
+# Run the GUI launcher from that single portable folder:
+./_Build/linux-native/install/launcher
 ```
+
+After `cmake --build` alone the targets stay in their subproject folders
+(`_Build/linux-native/kyty_emulator`, `_Build/linux-native/launcher/launcher`,
+`_Build/linux-native/updater/kyty_updater`) and use the system Qt. The `install` step copies
+`launcher`, `kyty_emulator`, `kyty_updater`, `assets/`, `plugins/` and `lib/libQt6*` into
+`_Build/linux-native/install/` with `qt.conf` and `$ORIGIN/lib` RPATH. You can move that folder
+anywhere (e.g. `~/Games/KytyPS5`) and launch `./launcher` from it; logs (`_kyty.txt`),
+`_PipelineCache/` and save data are created inside that folder as well. On an already-configured
+build tree whose cache still has `/usr/local`, pass an explicit prefix instead:
+`cmake --install _Build/linux-native --prefix "$PWD/_Build/linux-native/install"`.
 
 Equivalent manual flags on top of a normal Clang Release configure:
 

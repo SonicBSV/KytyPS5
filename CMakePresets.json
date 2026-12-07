@@ -15,7 +15,8 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_C_COMPILER": "clang",
-        "CMAKE_CXX_COMPILER": "clang++"
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}/_Build/linux/install"
       }
     },
     {
@@ -26,7 +27,8 @@
       "binaryDir": "${sourceDir}/_Build/linux-native",
       "cacheVariables": {
         "KYTY_MTUNE": "native",
-        "KYTY_ENABLE_LTO": "ON"
+        "KYTY_ENABLE_LTO": "ON",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}/_Build/linux-native/install"
       }
     },
     {
@@ -35,7 +37,8 @@
       "inherits": "linux-native",
       "binaryDir": "${sourceDir}/_Build/linux-core-native",
       "cacheVariables": {
-        "KYTY_BUILD_LAUNCHER": "OFF"
+        "KYTY_BUILD_LAUNCHER": "OFF",
+        "CMAKE_INSTALL_PREFIX": "${sourceDir}/_Build/linux-core-native/install"
       }
     }
   ],
@@ -43,17 +46,25 @@
     {
       "name": "linux-release",
       "configurePreset": "linux-release",
-      "targets": ["launcher", "kyty_emulator"]
+      "targets": [
+        "launcher",
+        "kyty_emulator"
+      ]
     },
     {
       "name": "linux-native",
       "configurePreset": "linux-native",
-      "targets": ["launcher", "kyty_emulator"]
+      "targets": [
+        "launcher",
+        "kyty_emulator"
+      ]
     },
     {
       "name": "linux-core-native",
       "configurePreset": "linux-core-native",
-      "targets": ["kyty_emulator"]
+      "targets": [
+        "kyty_emulator"
+      ]
     }
   ]
 }

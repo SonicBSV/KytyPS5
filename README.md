@@ -234,7 +234,13 @@ the `linux-native` preset (separate `_Build/linux-native` directory):
 ```bash
 cmake --preset linux-native
 cmake --build --preset linux-native --parallel
+cmake --install _Build/linux-native
+./_Build/linux-native/install/launcher
 ```
+
+Both presets set `CMAKE_INSTALL_PREFIX` to `_Build/<preset>/install`, so `cmake --install`
+collects `launcher`, `kyty_emulator`, `kyty_updater`, `assets/`, Qt libraries and plugins into
+one portable folder without touching `/usr/local`.
 
 See [docs/linux-fhd-dlss.md](docs/linux-fhd-dlss.md) for 1080p60 output, reporting FHD to
 4K-pinned games (`--video-out-fhd`), setting up the Linux DLSS model, Transparent Huge Pages,
