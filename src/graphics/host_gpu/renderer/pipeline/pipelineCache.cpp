@@ -214,14 +214,16 @@ std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPip
 }
 
 std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
-	return call_source
-	    ? std::span<const uint32_t>(call_source->linked->code).subspan(call_source->code.size())
+	return call_source && call_source->linked
+	    ? std::span<const uint32_t>(call_source->linked->code)
+	          .subspan(call_source->linked->caller_words)
 	    : std::span<const uint32_t>{};
 }
 
 bool PipelineCache::Program::RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime) {
 	const auto revision = call_source->revision;
 	ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
+	if (call_source->unsupported_call_pc != UINT32_MAX) return false;
 	resource_plan.source_reads = call_source->reads;
 	return revision != call_source->revision;
 }
@@ -398,6 +400,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
 	};
+	const auto skip_call = [&](uint32_t call_pc) {
+		PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
+		                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
+		                 params.hash, call_pc);
+	};
 	bool source_changed = false;
 	if (entry != m_program_cache.end()) {
 		auto& cached = entry->second;
@@ -405,6 +412,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		ShaderModule* module = nullptr;
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
+			if (cached.call_source->unsupported_call_pc != UINT32_MAX) {
+				skip_call(cached.call_source->unsupported_call_pc);
+				cached.call_source.reset();
+				cached.skip_dispatch = true;
+				return nullptr;
+			}
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data);
 		} else {
 			module = cached.FindModule<false>(runtime, push_data);
@@ -426,9 +439,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 		if (source.unsupported_call_pc != UINT32_MAX) {
-			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
-			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
-			                 params.hash, source.unsupported_call_pc);
+			skip_call(source.unsupported_call_pc);
 			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
 		}
@@ -437,7 +448,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	ShaderRecompiler::TranslateResult translated;
 	if (current != nullptr) {
 		if (!current->calls.empty()) {
-			if (entry == m_program_cache.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
+			if (entry == m_program_cache.end()) {
+				ShaderRecompiler::RefreshShaderSource(*current, runtime);
+				if (current->unsupported_call_pc != UINT32_MAX) {
+					skip_call(current->unsupported_call_pc);
+					m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+					return nullptr;
+				}
+			}
 			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
 			translated.program.source_reads = current->reads;
 		} else {

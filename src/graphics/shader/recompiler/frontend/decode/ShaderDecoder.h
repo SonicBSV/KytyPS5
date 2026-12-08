@@ -901,7 +901,9 @@ struct Instruction {
 struct Program {
 	std::span<const uint32_t> code;
 	std::vector<Instruction>  instructions;
-	bool                     has_swap_pc = false;
+	bool                     has_swap_pc      = false;
+	// Appended call stubs/leaves follow the caller and branch back into it; order blocks by use.
+	bool                     has_linked_calls = false;
 };
 
 // Code spans are trusted to contain complete instructions, valid branch targets, and 32-bit PCs.

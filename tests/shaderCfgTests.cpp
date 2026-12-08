@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/shader/recompiler/ShaderCalls.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
@@ -7956,6 +7957,366 @@ void TestMemoryFedScalarLeafCall() {
   }
 }
 
+void TestTableFedScalarLeafCalls() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0040000ull;
+  constexpr uint64_t srt_addr = base;
+  constexpr uint64_t table_a = base + 0x200;
+  constexpr uint64_t table_b = base + 0x400;
+  constexpr uint64_t out_addr = base + 0x600;
+  constexpr uint64_t fn0 = base + 0x800;
+  constexpr uint64_t fn1 = fn0 + 0x100000000ull; // Same low32 as fn0, different high32.
+  constexpr uint64_t fn2 = base + 0x840;
+  constexpr uint64_t fn3 = base + 0x880;
+
+  struct Memory {
+    std::array<uint32_t, 0x1000 / 4> words{};
+    std::array<uint32_t, 4> high_leaf{};
+    bool readable = true;
+    bool readable_tables = true;
+    bool readable_high = true;
+  } memory;
+  const auto put = [&](uint64_t at, std::initializer_list<uint32_t> values) {
+    Check(at >= base && at + values.size() * 4u <= base + memory.words.size() * 4u,
+          "table-call fixture write left its low window");
+    std::copy(values.begin(), values.end(), memory.words.begin() + (at - base) / 4u);
+  };
+  const auto put_vsharp = [&](uint64_t at, uint64_t buffer, uint16_t stride,
+                              uint32_t records) {
+    ShaderBufferResource descriptor{};
+    descriptor.UpdateAddress48(buffer);
+    descriptor.fields[1] |= static_cast<uint32_t>(stride) << 16u;
+    descriptor.fields[2] = records;
+    for (uint32_t i = 0; i < 4u; ++i) memory.words[(at - base) / 4u + i] = descriptor.fields[i];
+  };
+  const auto put_row = [&](uint64_t table, uint32_t row, uint64_t pc, uint32_t raw_low,
+                           uint32_t tag) {
+    put(table + row * 16u, {raw_low, static_cast<uint32_t>(pc >> 32u), 0xa5000000u | tag,
+                            0x5a000000u | tag});
+  };
+  put_vsharp(srt_addr + 0x20, table_a, 16, 5);
+  put_vsharp(srt_addr + 0x10, table_b, 16, 2);
+  put_row(table_a, 0, fn0, static_cast<uint32_t>(fn0), 0);
+  put_row(table_a, 1, fn1, static_cast<uint32_t>(fn1), 1);
+  put_row(table_a, 2, fn0, static_cast<uint32_t>(fn0), 2); // Same PC, other payload.
+  put_row(table_a, 3, fn0, static_cast<uint32_t>(fn0) | 2u, 3); // Low bits ignored by SWAPPC.
+  put(table_a + 4u * 16u, {0u, 0u, 0u, 0u}); // Unused zero padding slot.
+  put_row(table_b, 0, fn2, static_cast<uint32_t>(fn2), 4);
+  put_row(table_b, 1, fn0, static_cast<uint32_t>(fn0), 5);
+  const auto restore_leaves = [&] {
+    put(fn0, {EncodeVop1(0x01, 2, 16), EncodeVop1(0x01, 3, 17), EncodeSop1(0x21, 125, 14)});
+    put(fn2, {EncodeVop1(0x01, 4, 16), EncodeSop1(0x21, 125, 14)});
+    put(fn3, {EncodeVop1(0x01, 2, 16), EncodeVop1(0x01, 4, 17), EncodeSop1(0x21, 125, 14)});
+    memory.high_leaf = {EncodeVop1(0x01, 2, 17), EncodeVop1(0x01, 3, 16),
+                        EncodeSop1(0x21, 125, 14), 0u};
+  };
+  restore_leaves();
+  for (uint32_t i = 0; i <= kMaxCallTargets; ++i) {
+    put(base + 0x900u + i * 0x10u, {EncodeVop1(0x01, 2, 16), EncodeSop1(0x21, 125, 14)});
+  }
+
+  const auto read = [](void* data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (!m.readable || (address & 3u) != 0u || address > UINT64_MAX - out.size_bytes())
+      return false;
+    for (size_t i = 0; i < out.size(); ++i) {
+      const uint64_t at = address + i * 4u;
+      if (at >= base && at + 4u <= base + m.words.size() * 4u) {
+        if (!m.readable_tables && ((at >= table_a && at < table_a + 0x120u) ||
+                                   (at >= table_b && at < table_b + 0x40u)))
+          return false;
+        out[i] = m.words[(at - base) / 4u];
+      } else if (at >= fn1 && at + 4u <= fn1 + m.high_leaf.size() * 4u) {
+        if (!m.readable_high) return false;
+        out[i] = m.high_leaf[(at - fn1) / 4u];
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  FakeGuestMemory fake(read, &memory);
+  std::array<uint32_t, 64> user_data{};
+  user_data[12] = static_cast<uint32_t>(srt_addr);
+  user_data[13] = static_cast<uint32_t>(srt_addr >> 32u);
+  user_data[24] = static_cast<uint32_t>(out_addr);
+  user_data[25] = static_cast<uint32_t>(out_addr >> 32u);
+  user_data[26] = 16;
+  user_data[27] = 3u << 28u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                         .read_specialization_memory = read};
+
+  // Exact RDNA2 waterfall loop words from CS_71576779c438bc01 (0x3b4..0x3f8).
+  const auto append_waterfall = [](std::vector<uint32_t>& code, uint32_t vsharp_imm,
+                                   uint32_t smem_word = 0xf4280400u) {
+    code.insert(code.end(), {0xbe8a047eu, 0xf4080006u, 0xfa000000u | vsharp_imm, 0x7e020281u});
+    const auto loop = static_cast<int32_t>(code.size());
+    code.insert(code.end(), {
+        0x7ed40500u, 0xbeb0047eu, 0x7da4006au, 0x7e020280u, 0x8f6a846au,
+        smem_word, 0xd4000000u, 0xbf8cc07fu,
+        0xbe8e0310u, 0xbe8f0311u, 0xbe900312u, 0xbe910313u,
+        0xbe8e210eu, 0xbefe0430u, 0x7daa0280u});
+    const auto branch = static_cast<int32_t>(code.size());
+    code.push_back(EncodeSopp(0x09, static_cast<uint32_t>(loop - branch - 1)));
+    code.push_back(0xbefe040au);
+  };
+  const auto append_store = [](std::vector<uint32_t>& code, uint32_t vgpr, uint32_t offset) {
+    code.insert(code.end(), {EncodeMubuf0(0x1c, offset, false), EncodeMubuf1(vgpr, 6, 0)});
+  };
+  std::vector<uint32_t> caller{EncodeVop1(0x01, 2, 128), EncodeVop1(0x01, 3, 128),
+                               EncodeVop1(0x01, 4, 128)};
+  append_waterfall(caller, 0x20u);
+  append_store(caller, 2, 0);
+  append_store(caller, 3, 4);
+  append_waterfall(caller, 0x10u);
+  append_store(caller, 4, 8);
+  caller.push_back(EncodeSopp(0x01));
+  std::vector<uint32_t> call_pcs;
+  for (size_t i = 0; i < caller.size(); ++i)
+    if (caller[i] == 0xbe8e210eu) call_pcs.push_back(static_cast<uint32_t>(i * 4u));
+  Check(call_pcs.size() == 2, "fixture lost one of its two waterfall call sites");
+
+  auto source = PrepareShaderSource(caller, options);
+  Check(source.unsupported_call_pc == UINT32_MAX && source.calls.size() == 2,
+        "bounded V# waterfall call was rejected before refresh");
+  const auto& linked = RefreshShaderSource(source, runtime);
+  Check(source.revision == 1 && source.linked->functions.size() == 4,
+        "unique table targets were not cloned once per call site");
+  Check(std::ranges::none_of(linked.instructions, [](const auto& inst) {
+          return inst.opcode == Decoder::Opcode::S_SWAPPC_B64;
+        }),
+        "linked table call retained a dynamic SWAPPC");
+  for (size_t site = 0; site < 2u; ++site) {
+    const auto& inst = linked.instructions[source.calls[site].instruction];
+    Check(inst.opcode == Decoder::Opcode::S_BRANCH && inst.pc == call_pcs[site] &&
+              inst.word_count == 1u && inst.branch_target >= caller.size() * 4u,
+          "table SWAPPC was not replaced by a same-width branch to its dispatch stub");
+  }
+  uint32_t compares = 0;
+  uint32_t high_targets = 0;
+  for (const auto& inst : linked.instructions) {
+    if (inst.opcode != Decoder::Opcode::S_CMP_EQ_U32) continue;
+    ++compares;
+    Check(inst.src1.kind == Decoder::OperandKind::LiteralConstant &&
+              (inst.src0.reg == 14u || inst.src0.reg == 15u),
+          "table dispatch compared something other than the loaded target pair");
+    if (inst.src0.reg == 15u && inst.src1.value == static_cast<uint32_t>(fn1 >> 32u))
+      ++high_targets;
+  }
+  Check(compares == 10u && high_targets == 1u,
+        "low32 collision across 4 GiB regions or low-bit alias was not disambiguated");
+  for (size_t site = 0; site < 2u; ++site) {
+    const uint32_t arms = site == 0u ? 3u : 2u;
+    const auto returns = std::ranges::count_if(linked.instructions, [&](const auto& inst) {
+      return inst.opcode == Decoder::Opcode::S_MOV_B32 && inst.pc >= caller.size() * 4u &&
+             inst.dst.kind == Decoder::OperandKind::Sgpr && inst.dst.reg == 14u &&
+             inst.src0.kind == Decoder::OperandKind::LiteralConstant &&
+             inst.src0.value == call_pcs[site] + 4u;
+    });
+    Check(returns == arms, "matched table arm did not write back SWAPPC's return PC");
+  }
+  for (const auto& inst : linked.instructions) {
+    if (!Decoder::IsDirectBranch(inst.opcode)) continue;
+    Check(std::ranges::binary_search(linked.instructions, inst.branch_target, {},
+                                     &Decoder::Instruction::pc),
+          "synthesized call branch did not land on an instruction boundary");
+  }
+  auto native = CFG::BuildGraph(linked);
+  auto structured = CFG::Structurize(native);
+  Check(!native.unsupported && !native.irreducible && !structured.unsupported,
+        "multi-target waterfall calls did not keep reducible structured control flow");
+  auto translated = TranslateProgram(linked, options);
+  IR::ValidateProgram(translated.program);
+  translated.program.source_reads = source.reads;
+  auto plan = IR::ExtractResourcePlan(translated.program);
+  IR::ResourceSnapshot snapshot;
+  IR::ResourceSpecialization specialization;
+  Check(IR::MaterializeResources(plan, runtime, snapshot, specialization) &&
+            plan.capture_specialization_reads &&
+            std::ranges::any_of(plan.source_reads, [&](const auto& read_span) {
+              return read_span.first <= table_a + 16u &&
+                     table_a + 24u <= read_span.first + read_span.second;
+            }),
+        "table-call plan lost its probed table dependency");
+
+  // As for uniform calls, direct stores keep table and leaf spans in specialization reads.
+  user_data[24] = static_cast<uint32_t>(table_a + 0x10u);
+  Check(IR::MaterializeResources(plan, runtime, snapshot, specialization) &&
+            std::ranges::find(snapshot.specialization_reads,
+                              std::pair<uint64_t, uint64_t>{table_a, 72u}) !=
+                snapshot.specialization_reads.end() &&
+            std::ranges::find(snapshot.specialization_reads,
+                              std::pair<uint64_t, uint64_t>{fn0, 12u}) !=
+                snapshot.specialization_reads.end(),
+        "table-call dependencies were lost from specialization reads");
+  user_data[24] = static_cast<uint32_t>(out_addr);
+  Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+        "restored output buffer did not rematerialize");
+
+  // Payload dwords are read by the GPU's own SMEM load: changing only them relinks nothing.
+  const auto* code_storage = source.linked->code.data();
+  put(table_a + 16u + 8u, {0xdeadbeefu, 0x12345678u});
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 1 &&
+            source.linked->decoded.instructions.data() == linked.instructions.data() &&
+            source.linked->code.data() == code_storage,
+        "payload-only table edit rebuilt the linked call program");
+
+  // Selecting a new target PC relinks and records its leaf dependency.
+  put(table_a + 16u, {static_cast<uint32_t>(fn3), static_cast<uint32_t>(fn3 >> 32u)});
+  const auto& relinked = RefreshShaderSource(source, runtime);
+  Check(source.revision == 2 && source.linked->functions.size() == 4 &&
+            std::ranges::find(source.reads, std::pair<uint64_t, uint64_t>{fn3, 12u}) !=
+                source.reads.end(),
+        "changed table target did not relink its leaf");
+  auto relinked_ir = TranslateProgram(relinked, options);
+  IR::ValidateProgram(relinked_ir.program);
+  relinked_ir.program.source_reads = source.reads;
+  auto relinked_plan = IR::ExtractResourcePlan(relinked_ir.program);
+  Check(IR::MaterializeResources(relinked_plan, runtime, snapshot, specialization),
+        "relinked multi-target call failed resource materialization");
+
+  // Editing leaf instructions in place relinks even when its address and size stay the same.
+  put(fn3, {EncodeVop1(0x01, 2, 16), EncodeVop1(0x01, 3, 17), EncodeSop1(0x21, 125, 14)});
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 3, "in-place table callee edit did not relink");
+  restore_leaves();
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 4, "restoring table callee bytes did not relink");
+
+  // Unlike a uniform target, relocating identical leaf bytes rewrites stub literal compares.
+  constexpr uint64_t fn4 = base + 0x8c0u;
+  put(fn4, {EncodeVop1(0x01, 2, 16), EncodeVop1(0x01, 4, 17), EncodeSop1(0x21, 125, 14)});
+  put(table_a + 16u, {static_cast<uint32_t>(fn4), static_cast<uint32_t>(fn4 >> 32u)});
+  const auto& moved = RefreshShaderSource(source, runtime);
+  Check(source.revision == 5 &&
+            std::ranges::any_of(moved.instructions, [&](const auto& inst) {
+              return inst.opcode == Decoder::Opcode::S_CMP_EQ_U32 && inst.src0.reg == 14u &&
+                     inst.src1.kind == Decoder::OperandKind::LiteralConstant &&
+                     inst.src1.value == static_cast<uint32_t>(fn4);
+            }),
+        "relocated table target kept stale literal compares in its dispatch stub");
+  put(table_a + 16u, {static_cast<uint32_t>(fn3), static_cast<uint32_t>(fn3 >> 32u)});
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 6, "restoring table target did not relink");
+
+  const auto expect_unsupported = [&](std::span<const uint32_t> code, uint32_t pc,
+                                      const char* message) {
+    auto candidate = PrepareShaderSource(code, options);
+    Check(candidate.unsupported_call_pc == UINT32_MAX,
+          "statically valid call table was rejected before reading runtime bounds");
+    (void)RefreshShaderSource(candidate, runtime);
+    Check(candidate.unsupported_call_pc == pc && !candidate.linked, message);
+  };
+  // A live linked source that outgrows its table bound must degrade to skip, never EXIT.
+  put_vsharp(srt_addr + 0x20, table_a, 16, kMaxCallTableRecords + 1u);
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.unsupported_call_pc == call_pcs[0] && !source.linked,
+        "oversized table on refresh did not fail closed");
+  expect_unsupported(caller, call_pcs[0], "oversized V# call table was not rejected");
+
+  put_vsharp(srt_addr + 0x20, table_a, 16, kMaxCallTargets + 1u);
+  for (uint32_t i = 0; i <= kMaxCallTargets; ++i) {
+    const uint64_t pc = base + 0x900u + i * 0x10u;
+    put_row(table_a, i, pc, static_cast<uint32_t>(pc), i);
+  }
+  expect_unsupported(caller, call_pcs[0], "excess unique call targets were not rejected");
+  put_vsharp(srt_addr + 0x20, table_a, 16, 5);
+  put_row(table_a, 0, fn0, static_cast<uint32_t>(fn0), 0);
+  put_row(table_a, 1, fn1, static_cast<uint32_t>(fn1), 1);
+  put(table_b, {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+  expect_unsupported(caller, call_pcs[1], "all-null call table was not rejected");
+  put_row(table_b, 0, fn2, static_cast<uint32_t>(fn2), 4);
+  put_row(table_b, 1, fn0, static_cast<uint32_t>(fn0), 5);
+
+  memory.readable_tables = false;
+  expect_unsupported(caller, call_pcs[0], "unreadable call table did not fail closed");
+  memory.readable_tables = true;
+  memory.readable_high = false;
+  expect_unsupported(caller, call_pcs[0], "unreadable high-region leaf did not fail closed");
+  memory.readable_high = true;
+  put(fn2, {EncodeSopp(0x01)});
+  expect_unsupported(caller, call_pcs[1], "non-leaf table callee did not fail closed");
+  put(fn2, {0xff000000u, 0u, EncodeSop1(0x21, 125, 14)});
+  expect_unsupported(caller, call_pcs[1], "unknown-family table callee did not fail closed");
+  put(fn2, {EncodeSMovB32(14, 129), EncodeSop1(0x21, 125, 14)});
+  expect_unsupported(caller, call_pcs[1], "return-pair-clobbering table callee was linked");
+  restore_leaves();
+  put_row(table_b, 0, 0xfffffffffffffffcull, 0xfffffffcu, 6);
+  expect_unsupported(caller, call_pcs[1], "out-of-range 64-bit table target did not fail closed");
+  put_row(table_b, 0, fn2, static_cast<uint32_t>(fn2), 4);
+
+  // A table V# kept live across an earlier call must not be clobbered by that call's callee.
+  // s_load_dwordx4 s[20:23], s[12:13], +0x20 keeps one table V# live across both calls.
+  std::vector<uint32_t> shared{EncodeVop1(0x01, 2, 128), EncodeVop1(0x01, 3, 128),
+                               EncodeVop1(0x01, 4, 128), 0xf4080506u, 0xfa000020u};
+  append_waterfall(shared, 0x20u, 0xf428040au);
+  append_store(shared, 2, 0);
+  append_waterfall(shared, 0x20u, 0xf428040au);
+  append_store(shared, 4, 8);
+  shared.push_back(EncodeSopp(0x01));
+  std::vector<uint32_t> shared_call_pcs;
+  for (size_t i = 0; i < shared.size(); ++i)
+    if (shared[i] == 0xbe8e210eu) shared_call_pcs.push_back(static_cast<uint32_t>(i * 4u));
+  Check(shared_call_pcs.size() == 2, "shared-V# fixture lost a call site");
+  auto shared_source = PrepareShaderSource(shared, options);
+  Check(shared_source.unsupported_call_pc == UINT32_MAX,
+        "shared table V# was rejected statically");
+  (void)RefreshShaderSource(shared_source, runtime);
+  Check(shared_source.revision == 1 && shared_source.calls.front().preserved_registers.test(20u),
+        "live table V# dependency did not cross the first call");
+  put(fn0, {EncodeSMovB32(20, 129), EncodeVop1(0x01, 2, 16), EncodeVop1(0x01, 3, 17),
+            EncodeSop1(0x21, 125, 14)});
+  expect_unsupported(shared, shared_call_pcs[0],
+                     "callee clobbering a table V# live across its call was linked");
+  restore_leaves();
+
+  // Eight-byte {pc_lo, pc_hi} records use the same lowering without a payload load.
+  put_vsharp(srt_addr + 0x20, table_a, 8, 2);
+  put(table_a, {static_cast<uint32_t>(fn0), static_cast<uint32_t>(fn0 >> 32u),
+                static_cast<uint32_t>(fn2), static_cast<uint32_t>(fn2 >> 32u)});
+  const uint32_t narrow[] = {
+      0xf4080006u, 0xfa000020u,
+      0x7ed40500u, 0x8f6a836au, EncodeSmem0(0x09, 14, 0), 106u << 25u,
+      0xbf8cc07fu, 0xbe8e210eu, EncodeVop1(0x01, 2, 128),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(2, 6, 0), EncodeSopp(0x01)};
+  auto narrow_source = PrepareShaderSource(narrow, options);
+  Check(narrow_source.unsupported_call_pc == UINT32_MAX,
+        "8-byte call records were rejected statically");
+  auto narrow_ir = TranslateProgram(RefreshShaderSource(narrow_source, runtime), options);
+  IR::ValidateProgram(narrow_ir.program);
+  Check(narrow_source.linked->functions.size() == 2,
+        "8-byte call table did not clone both targets");
+
+  // CS_7157 shape: a forward-targeted cold tail follows S_ENDPGM, ends in S_BRANCH, and
+  // leaves only zero alignment words that the appended dispatch stub replaces.
+  put_vsharp(srt_addr + 0x20, table_a, 16, 5);
+  std::vector<uint32_t> cold{EncodeVop1(0x01, 2, 128)};
+  append_waterfall(cold, 0x20u);
+  cold.push_back(EncodeSopp(0x04, 1)); // s_cbranch_scc0 cold (past S_ENDPGM)
+  cold.push_back(EncodeSopp(0x01));
+  cold.push_back(EncodeSMovB32(2, 129));
+  const auto back = static_cast<int32_t>(cold.size());
+  cold.insert(cold.end(), {EncodeSopp(0x02, static_cast<uint32_t>(-back - 1)), 0u, 0u});
+  auto cold_source = PrepareShaderSource(cold, options);
+  Check(cold_source.unsupported_call_pc == UINT32_MAX &&
+            cold_source.decoded.instructions.back().opcode == Decoder::Opcode::S_BRANCH,
+        "cold-tail call fixture was not decoded through its trailing branch");
+  const auto& cold_linked = RefreshShaderSource(cold_source, runtime);
+  Check(cold_source.linked.has_value() &&
+            cold_source.linked->caller_words == cold.size() - 2u &&
+            cold_linked.instructions.back().pc +
+                    cold_linked.instructions.back().word_count * 4u ==
+                cold_linked.code.size() * 4u &&
+            cold_linked.instructions[cold_source.calls.front().instruction].branch_target ==
+                (cold.size() - 2u) * 4u,
+        "cold-tail zero padding desynchronized linked PCs from code words");
+  auto cold_ir = TranslateProgram(cold_linked, options);
+  IR::ValidateProgram(cold_ir.program);
+}
+
 void TestNewShaderRecompilerSetpcBranch() {
   const uint32_t shader[] = {
       EncodeSop1(0x1f, 4, 0),      // s_getpc_b64 s[4:5]
@@ -14293,6 +14654,7 @@ int main() {
   TestNewShaderRecompilerSetpcLongBranch();
   TestGraphicsComputeGetreg();
   TestMemoryFedScalarLeafCall();
+  TestTableFedScalarLeafCalls();
   TestFusedShaderHandoffPreservesRegisters();
   TestMeshExportStorage();
   TestMergedShaderUserDataSnapshot();

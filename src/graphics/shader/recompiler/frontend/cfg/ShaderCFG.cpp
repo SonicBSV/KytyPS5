@@ -1613,9 +1613,10 @@ Graph BuildGraph(const Decoder::Program& program) {
 	}
 	SortUnique(graph.code_table_load_pcs);
 
-	if (!indirect_setpc && std::ranges::any_of(program.instructions, [](const auto& inst) {
-		    return inst.opcode == Opcode::S_SWAPPC_B64 && inst.branch_target != UINT32_MAX;
-		})) {
+	const bool has_linked_swappc = std::ranges::any_of(program.instructions, [](const auto& inst) {
+		return inst.opcode == Opcode::S_SWAPPC_B64 && inst.branch_target != UINT32_MAX;
+	});
+	if (!indirect_setpc && (program.has_linked_calls || has_linked_swappc)) {
 		// Linked leaf bodies follow the caller in native PC order. Visit them in
 		// execution order so returning to the caller does not manufacture goto loops.
 		std::vector<bool> visited(graph.blocks.size(), false);

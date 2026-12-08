@@ -389,8 +389,9 @@ Program DecodeFrontProgram(std::span<const uint32_t> front) {
 void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 	program.instructions.clear();
 	program.instructions.reserve(code.size());
-	program.code = code;
-	program.has_swap_pc = false;
+	program.code             = code;
+	program.has_swap_pc      = false;
+	program.has_linked_calls = false;
 
 	std::vector<bool> branch_targets;
 	bool              seen_endpgm        = false;

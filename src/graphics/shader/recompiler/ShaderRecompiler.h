@@ -44,18 +44,40 @@ struct CompileResult {
 
 // Decoded source and typed scalar call queries are retained once per cache source.
 struct ShaderSource {
+	struct TableCall {
+		struct Candidate {
+			uint32_t low  = 0;
+			uint32_t high = 0;
+			bool operator==(const Candidate&) const = default;
+		};
+		// SRT-walkable V# of a bounded table whose GPU-loaded pair already sits in the call's SGPRs.
+		std::array<IR::Value, 4> descriptor;
+		uint32_t              stride     = 0;
+		uint32_t              offset     = 0;
+		uint32_t              immediate  = 0;
+		std::vector<Candidate> candidates;
+	};
 	struct Call {
-		uint32_t instruction;
+		uint32_t instruction = 0;
 		std::array<IR::Value, 2> target;
 		std::bitset<128> preserved_registers;
 		uint64_t address = 0;
+		std::optional<TableCall> table;
 	};
 	struct Linked {
-		struct Function { uint32_t offset; uint32_t size; };
+		struct Function {
+			uint32_t site    = 0;
+			uint64_t address = 0;
+			uint32_t offset  = 0;
+			uint32_t size    = 0;
+		};
 		std::vector<uint32_t> code;
 		Decoder::Program decoded;
 		std::vector<Function> functions;
+		std::vector<std::vector<TableCall::Candidate>> candidates;
 		std::vector<uint32_t> observed_function;
+		// First appended word (cold-tail zero padding is replaced, trailing data is preserved).
+		uint32_t caller_words = 0;
 	};
 	std::vector<uint32_t> code;
 	Decoder::Program decoded;
@@ -71,6 +93,8 @@ struct ShaderSource {
 [[nodiscard]] const char* StageName(ShaderType stage);
 [[nodiscard]] ShaderSource PrepareShaderSource(std::span<const uint32_t> code,
 	                                           const CompileOptions& options);
+// Links uniform targets fatally on invalid code; a GPU-selected table call that exceeds bounds
+// or has an unreadable table/leaf sets unsupported_call_pc, clears linked, and returns decoded.
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime);
 [[nodiscard]] TranslateResult TranslateProgram(const Decoder::Program& decoded,
 	                                           const CompileOptions& options);
