@@ -174,6 +174,14 @@ bool Inside(const Loop& t, const Block* block) {
 	return std::ranges::find(t.loop, block) != t.loop.end();
 }
 
+// LdsWaitBarrier only orders LDS around box pushes: it accesses no memory itself, yields no value,
+// and emits at most a memory-only barrier in loops (nothing unless the profile enables it for an
+// LDS-writing shader). Barrier, StoreCompletion, DataCacheInvalidate, and stores outside the box
+// path still disqualify the loop.
+bool IgnoredSideEffect(ValueOpcode op) {
+	return op == ValueOpcode::Reference || op == ValueOpcode::LdsWaitBarrier;
+}
+
 // Whether `header` heads a loop entered from one preheader, which `l` then holds.
 bool Enter(const Program& program, Block* header, Loop& l) {
 	if (header == nullptr || header->ImmPredecessors().size() != 2) return false;
@@ -246,7 +254,7 @@ bool MatchLoop(const Program& program, Inst& bvh, Value extent, Traversal& t) {
 		for (const auto& inst: *block) {
 			const auto op = inst.GetOpcode();
 			if (op == ValueOpcode::BvhIntersect && &inst != &bvh) return false;
-			if (!HasSideEffects(op) || op == ValueOpcode::Reference) continue;
+			if (!HasSideEffects(op) || IgnoredSideEffect(op)) continue;
 			uint32_t data = 3;
 			if (op == ValueOpcode::WriteSharedU32) {
 				data = 1;
@@ -810,7 +818,7 @@ bool MatchWalk(const Program& program, Inst& bvh, std::span<Inst* const> interse
 	for (const auto* block: w.loop) {
 		if (block != vote && !std::ranges::all_of(block->ImmSuccessors(), inside)) return false;
 		for (const auto& inst: *block) {
-			if (HasSideEffects(inst.GetOpcode()) && inst.GetOpcode() != ValueOpcode::Reference) {
+			if (HasSideEffects(inst.GetOpcode()) && !IgnoredSideEffect(inst.GetOpcode())) {
 				return false;
 			}
 		}
