@@ -306,6 +306,24 @@ uint32_t SpirvInstructionOpcodeCount(const std::vector<uint32_t> &binary,
   return count;
 }
 
+uint32_t SpirvGlslInstructionCount(const std::vector<uint32_t> &binary,
+                                   uint32_t instruction) {
+  uint32_t count = 0;
+  for (size_t i = 5; i < binary.size();) {
+    const uint32_t word = binary[i];
+    const uint32_t op = word & 0xffffu;
+    const uint32_t word_count = word >> 16u;
+    if (word_count == 0 || i + word_count > binary.size()) {
+      return count;
+    }
+    if (op == 12u && word_count >= 5u && binary[i + 4] == instruction) {
+      count++;
+    }
+    i += word_count;
+  }
+  return count;
+}
+
 void CheckSpirvPhiParents(const std::vector<uint32_t> &binary) {
   struct PhiParents {
     uint32_t target = 0;
@@ -4193,9 +4211,12 @@ void TestCustomVintrpMovTranslation() {
   mixed_ps_info.input_num = 1;
   options.input_info.pixel = &mixed_ps_info;
   auto mixed_result = RecompileForTest(mixed_shader, options);
+  // Per-vertex smooth inputs use P0 + Fma(P1 - P0, w1, Fma(P2 - P0, w2, P0)) (GLSLstd450Fma=50).
   Check(SpirvHasDecorationValue(mixed_result.spirv, 11u, 5286u) &&
-            SpirvInstructionOpcodeCount(mixed_result.spirv, 133u) == 3u,
-        "mixed ordinary/P0 input was not interpolated from per-vertex values");
+            SpirvInstructionOpcodeCount(mixed_result.spirv, 131u) == 2u &&
+            SpirvGlslInstructionCount(mixed_result.spirv, 50u) == 2u &&
+            SpirvInstructionOpcodeCount(mixed_result.spirv, 133u) == 0u,
+        "mixed ordinary/P0 input was not interpolated from P0 and per-vertex FMA deltas");
   CheckSpirvBinaryValidates(mixed_result.spirv);
 
   mixed_ps_info.ps_no_perspective = true;
