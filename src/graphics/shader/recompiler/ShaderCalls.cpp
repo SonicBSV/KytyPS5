@@ -706,8 +706,9 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				inst.pc += function_pc;
 				linked.decoded.instructions.push_back(std::move(inst));
 			}
-			linked.functions.push_back({static_cast<uint32_t>(i), address, function_offset,
-			                            function_size / sizeof(uint32_t)});
+			linked.functions.push_back(
+			    {static_cast<uint32_t>(i), address, function_offset,
+			     static_cast<uint32_t>(function_size / sizeof(uint32_t))});
 			function_pc += function_size;
 		}
 	}
