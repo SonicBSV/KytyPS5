@@ -662,7 +662,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 					if (nonfatal) {
 						reject = {.reason = "leaf-read", .address = read_at,
 						          .size = uint64_t {count} * sizeof(uint32_t),
-						          .count = index * sizeof(uint32_t), .words = {words[0]}};
+						          .count = index * uint32_t {sizeof(uint32_t)},
+						          .words = {words[0]}};
 						return nullptr;
 					}
 					EXIT("shader call at pc 0x%08x cannot read leaf code", call_pc);
