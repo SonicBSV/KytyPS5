@@ -59,9 +59,10 @@ bool CheckHeaderMatchAndRelinkSurvival(unsigned &tested) {
     std::fprintf(stderr, "header: record bytes changed header size\n");
     return false;
   }
-  // A relink only changes the executable file, never these semantic inputs. Both new lowering
-  // revisions must be reflected by an explicit revision >= 2 (lds_wait_barrier + S_BARRIER).
-  if (kShaderStoreSchema < 2u || kShaderStoreTranslatorRevision < 2u) {
+  // A relink only changes the executable file, never these semantic inputs. Lowering changes need
+  // explicit revisions: >= 2 (lds_wait_barrier + S_BARRIER) and >= 3 (table SWAPPC calls and
+  // LdsWaitBarrier-transparent ray queries; every rev-2 store cached software-only BVH loops).
+  if (kShaderStoreSchema < 2u || kShaderStoreTranslatorRevision < 3u) {
     std::fprintf(stderr, "header: translator revision %u / schema %u is stale\n",
                  kShaderStoreTranslatorRevision, kShaderStoreSchema);
     return false;
@@ -122,6 +123,18 @@ bool CheckHeaderRejections(unsigned &tested) {
       !Contains(translator_check.differences, "translator_revision=")) {
     std::fprintf(stderr, "header: translator bump not named (%s)\n",
                  translator_check.Summary().c_str());
+    return false;
+  }
+  ++tested;
+
+  // Rev-2 stores predate table-call lowering and cached BVH loops rejected by LdsWaitBarrier.
+  auto rev2 = inputs;
+  rev2.translator_revision = 2u;
+  const auto rev2_check = CheckShaderStoreHeader(EncodeShaderStoreHeader(rev2), inputs);
+  if (rev2_check.Reusable() || rev2_check.status != ShaderStoreHeaderStatus::TranslatorRevision ||
+      !Contains(rev2_check.differences, "translator_revision=2->")) {
+    std::fprintf(stderr, "header: rev-2 store was not invalidated (%s)\n",
+                 rev2_check.Summary().c_str());
     return false;
   }
   ++tested;

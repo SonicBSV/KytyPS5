@@ -27,7 +27,8 @@ inline constexpr uint32_t kShaderStoreSchema = 2u;
 // corresponding Spirv::Profile field change:
 //   1: initial revisioned format (covers --lds-wait-barrier store-completion emission);
 //   2: EmitBarrier promotes S_BARRIER to AcquireRelease when has_address_writes is set.
-inline constexpr uint32_t kShaderStoreTranslatorRevision = 2u;
+//   3: bounded V# table SWAPPC lowering and LdsWaitBarrier-transparent ray-query matching.
+inline constexpr uint32_t kShaderStoreTranslatorRevision = 3u;
 
 struct ShaderStoreHeaderInputs {
 	ShaderRecompiler::Spirv::Profile profile {};
