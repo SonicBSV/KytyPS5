@@ -2972,7 +2972,7 @@ static void WaitGpuWriteBacksBeforeProtect(uint64_t vaddr, uint64_t size,
 	if (g_gpu_resources == nullptr || !revokes_write || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
-	(void)g_gpu_resources->WaitWriteBacks(vaddr, size);
+	(void)g_gpu_resources->DrainMemoryWriteBacks(vaddr, size);
 }
 
 bool ProtectGuestMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode,

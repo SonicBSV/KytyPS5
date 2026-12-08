@@ -118,6 +118,10 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	return true;
 }
 
+bool RenderContext::DrainMemoryWriteBacks(uint64_t vaddr, uint64_t size) {
+	return WaitWriteBacks(vaddr, size);
+}
+
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	// Host I/O into the range, even one running past its mapping, would fail on its inaccessible
 	// pages, and a later write-back would overwrite it.
