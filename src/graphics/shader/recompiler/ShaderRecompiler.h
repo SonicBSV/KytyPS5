@@ -42,6 +42,18 @@ struct CompileResult {
 	IR::Program            program;
 };
 
+// Cold-path fail-closed diagnostics only; never touched by memory-fault or dispatch hot paths.
+struct CallRejectInfo {
+	const char* reason = nullptr; // Static string literal.
+	uint32_t call_pc = UINT32_MAX;
+	uint64_t address = 0; // V# base, failing guest read address, or leaf address.
+	uint64_t size = 0;    // V# byte size, failing read bytes, or leaf pc / branch target.
+	uint32_t stride = 0;  // Table stride / V# stride, or linked caller offset.
+	uint32_t count = 0;   // Record / unique target count, descriptor word index, or leaf bytes.
+	uint32_t detail = 0;  // Table first-slot offset, leaf opcode, or clobbered SGPR index.
+	std::array<uint32_t, 4> words {}; // Walked V# dwords or failing leaf instruction words.
+};
+
 // Decoded source and typed scalar call queries are retained once per cache source.
 struct ShaderSource {
 	struct TableCall {
@@ -84,6 +96,7 @@ struct ShaderSource {
 	IR::ResourcePlan call_targets;
 	std::vector<Call> calls;
 	uint32_t unsupported_call_pc = UINT32_MAX;
+	std::optional<CallRejectInfo> call_reject;
 	uint32_t wave_size = 64;
 	std::optional<Linked> linked;
 	uint64_t revision = 0;
@@ -94,7 +107,8 @@ struct ShaderSource {
 [[nodiscard]] ShaderSource PrepareShaderSource(std::span<const uint32_t> code,
 	                                           const CompileOptions& options);
 // Links uniform targets fatally on invalid code; a GPU-selected table call that exceeds bounds
-// or has an unreadable table/leaf sets unsupported_call_pc, clears linked, and returns decoded.
+// or has an unreadable table/leaf sets unsupported_call_pc + call_reject, clears linked, and
+// returns decoded.
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime);
 [[nodiscard]] TranslateResult TranslateProgram(const Decoder::Program& decoded,
 	                                           const CompileOptions& options);

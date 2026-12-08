@@ -140,28 +140,55 @@ bool MatchTableCall(const IR::Program& query, IR::Value low, IR::Value high, Tab
 }
 
 template <typename ReadCode>
-bool ProbeCallTable(TableCall& table, const IR::ResourcePlan& plan, ReadCode&& read_code) {
+bool ProbeCallTable(TableCall& table, const IR::ResourcePlan& plan, ReadCode&& read_code,
+                    CallRejectInfo& reject) {
 	table.candidates.clear();
 	std::array<uint32_t, 4> words {};
+	reject = {.reason = "descriptor-walk", .stride = table.stride,
+	          .detail = static_cast<uint32_t>(table.offset % table.stride) + table.immediate};
 	for (uint32_t word = 0; word < 4u; ++word) {
+		reject.count = word;
+		if (const auto* inst = table.descriptor[word].TryInstruction()) {
+			reject.words[word] = static_cast<uint32_t>(inst->GetOpcode());
+		} else {
+			reject.words[word] = table.descriptor[word].IsImmediate() ? 0xfffffffeu : 0xffffffffu;
+		}
 		if (!IR::WalkedValue(plan, table.descriptor[word], words[word])) return false;
 	}
 	ShaderBufferResource descriptor;
 	std::memcpy(descriptor.fields, words.data(), sizeof(descriptor.fields));
 	const uint64_t base = descriptor.Base48();
 	const uint64_t size = descriptor.GetSize();
+	reject = {.reason = "descriptor-format", .address = base, .size = size,
+	          .stride = descriptor.Stride(), .count = descriptor.NumRecords(),
+	          .detail = words[3], .words = words};
 	if (base == 0u || (base & 3u) != 0u || base > kAddressMask || size == 0u ||
 	    descriptor.Type() != 0u || descriptor.SwizzleEnabled() || descriptor.AddTid()) {
+		if (base == 0u) reject.reason = "descriptor-null-base";
+		else if ((base & 3u) != 0u) reject.reason = "descriptor-base-align";
+		else if (size == 0u) reject.reason = "descriptor-empty";
+		else if (descriptor.Type() != 0u) reject.reason = "descriptor-type";
+		else if (descriptor.SwizzleEnabled()) reject.reason = "descriptor-swizzle";
+		else if (descriptor.AddTid()) reject.reason = "descriptor-add-tid";
 		return false;
 	}
 	const uint64_t stride = table.stride;
 	const uint64_t first  = uint64_t {table.offset % table.stride} + table.immediate;
-	if (first + 8u > stride) return false;
+	reject.stride = table.stride;
+	reject.detail = static_cast<uint32_t>(first);
+	if (first + 8u > stride) {
+		reject.reason = "slot-layout";
+		return false;
+	}
 	// SMEM wraps dynamic U32 offsets before adding the aligned immediate; OOB slots read zero.
 	const uint64_t domain    = (uint64_t {1} << 32u) / stride;
 	const uint64_t available = size > first ? size - first : 0u;
 	const uint64_t count     = available < 8u ? 0u : std::min(domain, (available - 8u) / stride + 1u);
-	if (count == 0u || count > kMaxCallTableRecords) return false;
+	reject.count = static_cast<uint32_t>(std::min<uint64_t>(count, UINT32_MAX));
+	if (count == 0u || count > kMaxCallTableRecords) {
+		reject.reason = count == 0u ? "table-no-records" : "table-record-limit";
+		return false;
+	}
 
 	const uint64_t chunk_records = std::max<uint64_t>(1u, kCallTableChunkBytes / stride);
 	std::array<uint32_t, kCallTableChunkBytes / 4u + 2u> batch {};
@@ -172,9 +199,18 @@ bool ProbeCallTable(TableCall& table, const IR::ResourcePlan& plan, ReadCode&& r
 		const uint64_t bytes  = (rows - 1u) * stride + first + 8u;
 		if (offset > kAddressMask - base || bytes - 1u > kAddressMask - (base + offset) ||
 		    bytes / 4u > batch.size()) {
+			reject.reason  = "table-bounds";
+			reject.address = base;
+			reject.size    = offset + bytes;
 			return false;
 		}
-		if (!read_code(base + offset, std::span(batch).first(bytes / 4u))) return false;
+		if (!read_code(base + offset, std::span(batch).first(bytes / 4u))) {
+			reject.reason  = "table-read";
+			reject.address = base + offset;
+			reject.size    = bytes;
+			reject.count   = static_cast<uint32_t>(row);
+			return false;
+		}
 		for (uint64_t at = 0; at < rows; ++at) {
 			const auto index = static_cast<size_t>((at * stride + first) / 4u);
 			const TableCandidate candidate {batch[index], batch[index + 1u]};
@@ -186,12 +222,43 @@ bool ProbeCallTable(TableCall& table, const IR::ResourcePlan& plan, ReadCode&& r
 			}
 			if (std::ranges::find(unique, address) == unique.end()) {
 				unique.push_back(address);
-				if (unique.size() > kMaxCallTargets) return false;
+				if (unique.size() > kMaxCallTargets) {
+					reject.reason = "table-target-limit";
+					reject.size   = address;
+					reject.count  = static_cast<uint32_t>(unique.size());
+					reject.words  = {candidate.low, candidate.high,
+					                 static_cast<uint32_t>(row + at),
+					                 static_cast<uint32_t>(table.candidates.size())};
+					return false;
+				}
 			}
 		}
 		row += rows;
 	}
-	return !table.candidates.empty();
+	if (table.candidates.empty()) {
+		reject.reason = "table-all-null";
+		reject.words  = {batch[first / 4u], batch[first / 4u + 1u], 0u, 0u};
+		return false;
+	}
+	return true;
+}
+
+// Keeps the first declined span across reader-backed SRT thunks and table/leaf probes.
+struct SrtReadProbe {
+	void*               userdata       = nullptr;
+	IR::SrtMemoryReader reader         = nullptr;
+	uint64_t            failed_address = 0;
+	uint64_t            failed_bytes   = 0;
+};
+
+bool ProbeSrtRead(void* opaque, uint64_t address, std::span<uint32_t> values) {
+	auto& probe = *static_cast<SrtReadProbe*>(opaque);
+	if (probe.reader(probe.userdata, address, values)) return true;
+	if (probe.failed_bytes == 0u) {
+		probe.failed_address = address;
+		probe.failed_bytes   = values.size_bytes();
+	}
+	return false;
 }
 
 bool FitsSoppDelta(uint32_t from_pc, uint32_t to_pc) {
@@ -360,13 +427,21 @@ void PrepareCallTargets(ShaderSource& source, const CompileOptions& options) {
 			site.table = std::move(table);
 			continue;
 		}
+		std::array<uint32_t, 4> ops {};
 		for (uint32_t i = 0; i < 2u; ++i) {
-			if (walkable[i]) continue;
 			const auto* inst = halves[i].TryInstruction();
+			ops[i] = inst != nullptr ? static_cast<uint32_t>(inst->GetOpcode()) : 0xffffffffu;
+			if (walkable[i]) continue;
 			EXIT_IF(inst == nullptr || (inst->GetOpcode() != ValueOpcode::ReadConstBuffer &&
 			                            inst->GetOpcode() != ValueOpcode::LoadBufferU32));
 		}
 		source.unsupported_call_pc = call_pc;
+		source.call_reject = CallRejectInfo {
+		    .reason  = walkable[0] != walkable[1] ? "static-half-walkable" : "static-target",
+		    .call_pc = call_pc,
+		    .count   = (walkable[0] ? 1u : 0u) | (walkable[1] ? 2u : 0u),
+		    .words   = ops,
+		};
 		source.calls.clear();
 		return;
 	}
@@ -404,23 +479,53 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	EXIT_IF(source.unsupported_call_pc != UINT32_MAX);
 	auto& reads = source.reads;
 	reads.clear();
+	source.call_reject.reset();
+	SrtReadProbe probe {.userdata = runtime.userdata, .reader = runtime.read_specialization_memory};
+	auto observed = runtime;
+	if (probe.reader != nullptr) {
+		observed.userdata                   = &probe;
+		observed.read_specialization_memory = &ProbeSrtRead;
+	}
 	std::vector<uint32_t> flat;
-	const bool walked = IR::WalkSrt(source.call_targets, runtime, flat, &reads);
+	const bool walked = IR::WalkSrt(source.call_targets, observed, flat, &reads);
 	const auto read_code = [&](uint64_t address, std::span<uint32_t> words) {
-		if (runtime.read_specialization_memory == nullptr ||
-		    !runtime.read_specialization_memory(runtime.userdata, address, words)) return false;
+		if (probe.reader == nullptr || !ProbeSrtRead(&probe, address, words)) return false;
 		reads.emplace_back(address, words.size_bytes());
 		return true;
 	};
+	CallRejectInfo walk_reject {
+	    .reason = runtime.read_specialization_memory == nullptr ? "srt-no-reader" : "srt-walk",
+	    .stride = static_cast<uint32_t>(std::min<size_t>(runtime.user_data.size(), UINT32_MAX)),
+	    .count  = source.call_targets.srt_user_data,
+	    .detail = static_cast<uint32_t>(std::min<size_t>(reads.size(), UINT32_MAX)),
+	};
+	if (!walked) {
+		if (probe.failed_bytes != 0u) {
+			walk_reject.reason  = "srt-read";
+			walk_reject.address = probe.failed_address;
+			walk_reject.size    = probe.failed_bytes;
+		} else if (runtime.read_specialization_memory != nullptr) {
+			if (source.call_targets.srt_code == nullptr) walk_reject.reason = "srt-no-walker";
+			else if (runtime.user_data.size() < source.call_targets.srt_user_data)
+				walk_reject.reason = "srt-user-data-short";
+		}
+	}
+	CallRejectInfo reject = walk_reject;
 	const auto fail_unsupported = [&](const ShaderSource::Call& site) -> const Decoder::Program& {
 		source.unsupported_call_pc = source.decoded.instructions[site.instruction].pc;
+		reject.call_pc    = source.unsupported_call_pc;
+		source.call_reject = reject;
 		source.linked.reset();
 		return source.decoded;
 	};
 	for (auto& site: source.calls) {
 		const auto call_pc = source.decoded.instructions[site.instruction].pc;
 		if (site.table) {
-			if (!walked || !ProbeCallTable(*site.table, source.call_targets, read_code))
+			if (!walked) {
+				reject = walk_reject;
+				return fail_unsupported(site);
+			}
+			if (!ProbeCallTable(*site.table, source.call_targets, read_code, reject))
 				return fail_unsupported(site);
 			continue;
 		}
@@ -492,7 +597,10 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		return site.table.has_value();
 	});
 	if (source.code.size() > UINT32_MAX / sizeof(uint32_t)) {
-		if (first_table != source.calls.end()) return fail_unsupported(*first_table);
+		if (first_table != source.calls.end()) {
+			reject = {.reason = "caller-size", .size = source.code.size() * sizeof(uint32_t)};
+			return fail_unsupported(*first_table);
+		}
 		EXIT_IF(source.code.size() > UINT32_MAX / sizeof(uint32_t));
 	}
 	uint32_t caller_end =
@@ -512,7 +620,12 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		    std::ranges::none_of(source.decoded.instructions, [decoded_end](const auto& inst) {
 			    return Decoder::IsDirectBranch(inst.opcode) && inst.branch_target >= decoded_end;
 		    });
-		if (!cold_tail) return fail_unsupported(*first_table);
+		if (!cold_tail) {
+			reject = {.reason = "caller-cold-tail", .size = decoded_end,
+			          .stride = static_cast<uint32_t>(source.code.size() * sizeof(uint32_t)),
+			          .detail = static_cast<uint32_t>(last.opcode), .words = {last.raw[0]}};
+			return fail_unsupported(*first_table);
+		}
 		caller_end = decoded_end;
 		linked.code.resize(caller_end / sizeof(uint32_t));
 	}
@@ -522,10 +635,12 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 	const auto decode_leaf = [&](uint64_t address, uint32_t call_pc,
 	                             bool nonfatal) -> const std::vector<Decoder::Instruction>* {
 		if (const auto found = functions.find(address); found != functions.end()) return &found->second;
+		reject = {.reason = "leaf-decode", .address = address};
 		if (nonfatal &&
 		    (address > kAddressMask ||
 		     address > UINT64_MAX - (uint64_t {kMaxCallLeafBytes} +
 		                             Decoder::MaxInstructionRawWords * sizeof(uint32_t) * 2u))) {
+			reject.reason = "leaf-address";
 			return nullptr;
 		}
 		std::vector<Decoder::Instruction> function;
@@ -533,6 +648,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			std::array<uint32_t, Decoder::MaxInstructionRawWords> words {};
 			if (nonfatal && (uint64_t {index} * sizeof(uint32_t) > kMaxCallLeafBytes ||
 			                 index > UINT32_MAX / sizeof(uint32_t) - words.size())) {
+				reject.reason = "leaf-size";
+				reject.size   = uint64_t {index} * sizeof(uint32_t);
 				return nullptr;
 			}
 			EXIT_IF(index > UINT32_MAX / sizeof(uint32_t) - words.size() ||
@@ -540,14 +657,22 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			uint32_t count = 1;
 			Decoder::Instruction inst;
 			for (;;) {
-				if (!read_code(address + uint64_t {index} * sizeof(uint32_t),
-				               std::span(words).first(count))) {
-					if (nonfatal) return nullptr;
+				const uint64_t read_at = address + uint64_t {index} * sizeof(uint32_t);
+				if (!read_code(read_at, std::span(words).first(count))) {
+					if (nonfatal) {
+						reject = {.reason = "leaf-read", .address = read_at,
+						          .size = uint64_t {count} * sizeof(uint32_t),
+						          .count = index * sizeof(uint32_t), .words = {words[0]}};
+						return nullptr;
+					}
 					EXIT("shader call at pc 0x%08x cannot read leaf code", call_pc);
 				}
 				// DecodeInstruction traps on Family::Unknown; guest table slots fail closed instead.
 				if (nonfatal && count == 1u &&
 				    Decoder::GetInstructionFamily(words[0]) == Decoder::Family::Unknown) {
+					reject.reason = "leaf-encoding";
+					reject.size   = index * sizeof(uint32_t);
+					reject.words  = {words[0]};
 					return nullptr;
 				}
 				inst = {};
@@ -563,6 +688,11 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			                    inst.opcode == Decoder::Opcode::S_ENDPGM;
 			if (nonfatal && (nested || inst.opcode == Decoder::Opcode::UNSUPPORTED ||
 			                 inst.opcode == Decoder::Opcode::UNKNOWN)) {
+				reject.reason = nested ? "leaf-nested-control" : "leaf-opcode";
+				reject.size   = inst.pc;
+				reject.detail = static_cast<uint32_t>(inst.opcode);
+				reject.words  = {};
+				std::copy_n(inst.raw, std::min<uint32_t>(inst.word_count, 4u), reject.words.begin());
 				return nullptr;
 			}
 			EXIT_NOT_IMPLEMENTED(nested);
@@ -574,7 +704,16 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			if (!Decoder::IsDirectBranch(inst.opcode)) continue;
 			const bool on_boundary = std::ranges::binary_search(
 			    function, inst.branch_target, {}, &Decoder::Instruction::pc);
-			if (nonfatal && (inst.branch_target >= function_size || !on_boundary)) return nullptr;
+			if (nonfatal && (inst.branch_target >= function_size || !on_boundary)) {
+				reject.reason = !on_boundary && inst.branch_target < function_size
+				                    ? "leaf-branch-misaligned"
+				                    : "leaf-branch-range";
+				reject.size   = inst.pc;
+				reject.count  = function_size;
+				reject.detail = static_cast<uint32_t>(inst.opcode);
+				reject.words  = {inst.branch_target, inst.raw[0]};
+				return nullptr;
+			}
 		}
 		const auto [entry, inserted] = functions.try_emplace(address, std::move(function));
 		(void)inserted;
@@ -593,11 +732,17 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 		auto& layout = layouts[i];
 		layout.addresses = site_addresses(site);
 		if (nonfatal) {
-			if (call.word_count != 1u) return fail_unsupported(site);
+			if (call.word_count != 1u) {
+				reject = {.reason = "call-width", .count = call.word_count, .words = {call.raw[0]}};
+				return fail_unsupported(site);
+			}
 			const uint64_t stub_bytes =
 			    site.table->candidates.size() * uint64_t {kTableArmBytes} + kTableUnmatchedBytes;
 			if (next_pc > UINT32_MAX || stub_bytes > UINT32_MAX - next_pc ||
 			    !FitsSoppDelta(call.pc, static_cast<uint32_t>(next_pc))) {
+				reject = {.reason = "stub-range", .address = next_pc, .size = stub_bytes,
+				          .stride = caller_end,
+				          .count  = static_cast<uint32_t>(site.table->candidates.size())};
 				return fail_unsupported(site);
 			}
 			layout.stub_pc = static_cast<uint32_t>(next_pc);
@@ -610,6 +755,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			if (nonfatal) {
 				if (next_pc > UINT32_MAX - bytes ||
 				    !FitsSoppDelta(static_cast<uint32_t>(next_pc) + bytes - 4u, continuation)) {
+					reject = {.reason = "return-range", .address = address, .size = next_pc,
+					          .stride = caller_end, .count = bytes, .detail = continuation};
 					return fail_unsupported(site);
 				}
 			} else {
@@ -618,13 +765,20 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			layout.clone_pc.emplace(address, static_cast<uint32_t>(next_pc));
 			next_pc += bytes;
 		}
-		if (nonfatal && next_pc - caller_end > kMaxLinkedCallBytes) return fail_unsupported(site);
+		if (nonfatal && next_pc - caller_end > kMaxLinkedCallBytes) {
+			reject = {.reason = "linked-size", .address = layout.addresses.back(),
+			          .size = next_pc - caller_end, .stride = caller_end};
+			return fail_unsupported(site);
+		}
 		if (nonfatal) {
 			for (size_t arm = 0; arm < site.table->candidates.size(); ++arm) {
 				const auto arm_pc = layout.stub_pc + static_cast<uint32_t>(arm) * kTableArmBytes;
 				const auto target = layout.clone_pc.at(AlignedCallAddress(site.table->candidates[arm]));
-				if (!FitsSoppDelta(arm_pc + kTableArmBranchOffset, target))
+				if (!FitsSoppDelta(arm_pc + kTableArmBranchOffset, target)) {
+					reject = {.reason = "arm-range", .address = target, .size = arm_pc,
+					          .count = static_cast<uint32_t>(arm)};
 					return fail_unsupported(site);
+				}
 			}
 		}
 	}
@@ -680,12 +834,22 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				const bool writes_pair =
 				    CFG::MayWriteScalarRegister(inst, call.dst.reg, source.wave_size) ||
 				    CFG::MayWriteScalarRegister(inst, call.dst.reg + 1u, source.wave_size);
-				if (nonfatal && writes_pair) return fail_unsupported(site);
+				if (nonfatal && writes_pair) {
+					reject = {.reason = "leaf-writes-return", .address = address, .size = inst.pc,
+					          .stride = function_pc, .detail = call.dst.reg,
+					          .words = {inst.raw[0], static_cast<uint32_t>(inst.opcode)}};
+					return fail_unsupported(site);
+				}
 				EXIT_IF(writes_pair);
 				for (uint32_t code = 0; code < site.preserved_registers.size(); ++code) {
 					if (site.preserved_registers[code] &&
 					    CFG::MayWriteScalarRegister(inst, code, source.wave_size)) {
-						if (nonfatal) return fail_unsupported(site);
+						if (nonfatal) {
+							reject = {.reason = "leaf-clobbers-live", .address = address,
+							          .size = inst.pc, .stride = function_pc, .detail = code,
+							          .words = {inst.raw[0], static_cast<uint32_t>(inst.opcode)}};
+							return fail_unsupported(site);
+						}
 						EXIT("shader call at pc 0x%08x clobbers scalar target dependency s%u",
 						     call.pc, code);
 					}
@@ -694,12 +858,23 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				if (inst.opcode == Decoder::Opcode::S_SETPC_B64) {
 					const bool bad_return = inst.src0.kind != Decoder::OperandKind::Sgpr ||
 					                        inst.src0.reg != call.dst.reg;
-					if (nonfatal && bad_return) return fail_unsupported(site);
+					if (nonfatal && bad_return) {
+						reject = {.reason = "leaf-return-reg", .address = address, .size = inst.pc,
+						          .stride = function_pc, .detail = call.dst.reg,
+						          .words = {inst.raw[0], inst.src0.reg,
+						                    static_cast<uint32_t>(inst.src0.kind)}};
+						return fail_unsupported(site);
+					}
 					EXIT_NOT_IMPLEMENTED(bad_return);
 					inst.opcode = Decoder::Opcode::S_BRANCH;
 					inst.branch_target = continuation;
 				} else if (Decoder::IsDirectBranch(inst.opcode)) {
-					if (nonfatal && inst.branch_target >= function_size) return fail_unsupported(site);
+					if (nonfatal && inst.branch_target >= function_size) {
+						reject = {.reason = "leaf-branch-emit", .address = address, .size = inst.pc,
+						          .stride = function_pc, .count = function_size,
+						          .words = {inst.branch_target, inst.raw[0]}};
+						return fail_unsupported(site);
+					}
 					EXIT_IF(inst.branch_target >= function_size);
 					inst.branch_target += function_pc;
 				}

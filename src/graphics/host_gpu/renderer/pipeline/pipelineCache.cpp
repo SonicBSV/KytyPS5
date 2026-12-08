@@ -400,10 +400,23 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		module.info.bindings.AdvancePushData(push_data, module.info.stage);
 		return &module;
 	};
-	const auto skip_call = [&](uint32_t call_pc) {
-		PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
-		                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
-		                 params.hash, call_pc);
+	const auto skip_call = [&](const ShaderRecompiler::ShaderSource& rejected) {
+		const auto call_pc = rejected.unsupported_call_pc;
+		if (!rejected.call_reject) {
+			PipelineCacheLog(
+			    "!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
+			    "reason=unsupported GPU-selected callable target; rendering is incomplete",
+			    params.hash, call_pc);
+			return;
+		}
+		const auto& r = *rejected.call_reject;
+		PipelineCacheLog(
+		    "!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
+		    "reason=unsupported GPU-selected callable target ({}) addr=0x{:x} size=0x{:x} "
+		    "stride={} count={} detail=0x{:x} words=[{:08x} {:08x} {:08x} {:08x}]; "
+		    "rendering is incomplete",
+		    params.hash, call_pc, r.reason, r.address, r.size, r.stride, r.count, r.detail,
+		    r.words[0], r.words[1], r.words[2], r.words[3]);
 	};
 	bool source_changed = false;
 	if (entry != m_program_cache.end()) {
@@ -413,7 +426,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
 			if (cached.call_source->unsupported_call_pc != UINT32_MAX) {
-				skip_call(cached.call_source->unsupported_call_pc);
+				skip_call(*cached.call_source);
 				cached.call_source.reset();
 				cached.skip_dispatch = true;
 				return nullptr;
@@ -439,7 +452,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 		if (source.unsupported_call_pc != UINT32_MAX) {
-			skip_call(source.unsupported_call_pc);
+			skip_call(source);
 			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
 		}
@@ -451,7 +464,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (entry == m_program_cache.end()) {
 				ShaderRecompiler::RefreshShaderSource(*current, runtime);
 				if (current->unsupported_call_pc != UINT32_MAX) {
-					skip_call(current->unsupported_call_pc);
+					skip_call(*current);
 					m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 					return nullptr;
 				}

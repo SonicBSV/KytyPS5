@@ -8209,49 +8209,104 @@ void TestTableFedScalarLeafCalls() {
   Check(source.revision == 6, "restoring table target did not relink");
 
   const auto expect_unsupported = [&](std::span<const uint32_t> code, uint32_t pc,
-                                      const char* message) {
+                                      const char* reason, const char* message) -> CallRejectInfo {
     auto candidate = PrepareShaderSource(code, options);
     Check(candidate.unsupported_call_pc == UINT32_MAX,
           "statically valid call table was rejected before reading runtime bounds");
     (void)RefreshShaderSource(candidate, runtime);
     Check(candidate.unsupported_call_pc == pc && !candidate.linked, message);
+    Check(candidate.call_reject.has_value() && candidate.call_reject->call_pc == pc, message);
+    Check(std::strcmp(candidate.call_reject->reason, reason) == 0,
+          candidate.call_reject->reason);
+    return *candidate.call_reject;
   };
   // A live linked source that outgrows its table bound must degrade to skip, never EXIT.
   put_vsharp(srt_addr + 0x20, table_a, 16, kMaxCallTableRecords + 1u);
   (void)RefreshShaderSource(source, runtime);
-  Check(source.unsupported_call_pc == call_pcs[0] && !source.linked,
-        "oversized table on refresh did not fail closed");
-  expect_unsupported(caller, call_pcs[0], "oversized V# call table was not rejected");
+  Check(source.unsupported_call_pc == call_pcs[0] && !source.linked && source.call_reject &&
+            std::strcmp(source.call_reject->reason, "table-record-limit") == 0,
+        "oversized table on refresh did not fail closed with its record count");
+  auto info = expect_unsupported(caller, call_pcs[0], "table-record-limit",
+                                 "oversized V# call table was not rejected");
+  Check(info.address == table_a && info.stride == 16u &&
+            info.count == kMaxCallTableRecords + 1u && info.words[2] == kMaxCallTableRecords + 1u,
+        "record-limit rejection lost its V# snapshot");
 
   put_vsharp(srt_addr + 0x20, table_a, 16, kMaxCallTargets + 1u);
   for (uint32_t i = 0; i <= kMaxCallTargets; ++i) {
     const uint64_t pc = base + 0x900u + i * 0x10u;
     put_row(table_a, i, pc, static_cast<uint32_t>(pc), i);
   }
-  expect_unsupported(caller, call_pcs[0], "excess unique call targets were not rejected");
+  info = expect_unsupported(caller, call_pcs[0], "table-target-limit",
+                            "excess unique call targets were not rejected");
+  Check(info.count == kMaxCallTargets + 1u, "target-limit rejection lost its unique count");
   put_vsharp(srt_addr + 0x20, table_a, 16, 5);
   put_row(table_a, 0, fn0, static_cast<uint32_t>(fn0), 0);
   put_row(table_a, 1, fn1, static_cast<uint32_t>(fn1), 1);
+  put_row(table_a, 2, fn0, static_cast<uint32_t>(fn0), 2);
+  put_row(table_a, 3, fn0, static_cast<uint32_t>(fn0) | 2u, 3);
+  put(table_a + 4u * 16u, {0u, 0u, 0u, 0u});
   put(table_b, {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
-  expect_unsupported(caller, call_pcs[1], "all-null call table was not rejected");
+  info = expect_unsupported(caller, call_pcs[1], "table-all-null",
+                            "all-null call table was not rejected");
+  Check(info.address == table_b && info.count == 2u && info.words[0] == 0u && info.words[1] == 0u,
+        "all-null rejection lost its table bounds or first slot");
   put_row(table_b, 0, fn2, static_cast<uint32_t>(fn2), 4);
   put_row(table_b, 1, fn0, static_cast<uint32_t>(fn0), 5);
 
   memory.readable_tables = false;
-  expect_unsupported(caller, call_pcs[0], "unreadable call table did not fail closed");
+  info = expect_unsupported(caller, call_pcs[0], "table-read",
+                            "unreadable call table did not fail closed");
+  Check(info.address == table_a && info.size == 72u, "table-read rejection lost its read span");
   memory.readable_tables = true;
   memory.readable_high = false;
-  expect_unsupported(caller, call_pcs[0], "unreadable high-region leaf did not fail closed");
+  info = expect_unsupported(caller, call_pcs[0], "leaf-read",
+                            "unreadable high-region leaf did not fail closed");
+  Check(info.address == fn1 && info.size == 4u, "leaf-read rejection lost its failing address");
   memory.readable_high = true;
+  // Direct SRT loads zero-fill through FakeGuestMemory when the reader declines them.
+  memory.readable = false;
+  info = expect_unsupported(caller, call_pcs[0], "descriptor-null-base",
+                            "zero-filled SRT descriptor did not fail closed");
+  Check(info.words == std::array<uint32_t, 4>{},
+        "null-base rejection did not preserve the zeroed V# snapshot");
+  memory.readable = true;
+  {
+    auto no_reader = runtime;
+    no_reader.read_specialization_memory = nullptr;
+    auto candidate = PrepareShaderSource(caller, options);
+    (void)RefreshShaderSource(candidate, no_reader);
+    Check(candidate.call_reject &&
+              std::strcmp(candidate.call_reject->reason, "table-read") == 0,
+          "missing specialization reader did not fail closed on the table probe");
+  }
+  put(srt_addr + 0x20u + 12u, {1u << 30u});
+  info = expect_unsupported(caller, call_pcs[0], "descriptor-type",
+                            "non-buffer V# type was not rejected");
+  Check(info.words[3] == (1u << 30u) && info.address == table_a,
+        "descriptor-type rejection lost its raw V# dwords");
+  put_vsharp(srt_addr + 0x20, table_a, 16, 5);
+
   put(fn2, {EncodeSopp(0x01)});
-  expect_unsupported(caller, call_pcs[1], "non-leaf table callee did not fail closed");
+  info = expect_unsupported(caller, call_pcs[1], "leaf-nested-control",
+                            "non-leaf table callee did not fail closed");
+  Check(info.address == fn2 && info.words[0] == EncodeSopp(0x01),
+        "nested-control rejection lost its leaf address or word");
   put(fn2, {0xff000000u, 0u, EncodeSop1(0x21, 125, 14)});
-  expect_unsupported(caller, call_pcs[1], "unknown-family table callee did not fail closed");
+  info = expect_unsupported(caller, call_pcs[1], "leaf-encoding",
+                            "unknown-family table callee did not fail closed");
+  Check(info.address == fn2 && info.words[0] == 0xff000000u,
+        "leaf-encoding rejection lost its raw word");
   put(fn2, {EncodeSMovB32(14, 129), EncodeSop1(0x21, 125, 14)});
-  expect_unsupported(caller, call_pcs[1], "return-pair-clobbering table callee was linked");
+  info = expect_unsupported(caller, call_pcs[1], "leaf-writes-return",
+                            "return-pair-clobbering table callee was linked");
+  Check(info.address == fn2 && info.detail == 14u,
+        "return-pair clobber rejection lost its SGPR index");
   restore_leaves();
   put_row(table_b, 0, 0xfffffffffffffffcull, 0xfffffffcu, 6);
-  expect_unsupported(caller, call_pcs[1], "out-of-range 64-bit table target did not fail closed");
+  info = expect_unsupported(caller, call_pcs[1], "leaf-address",
+                            "out-of-range 64-bit table target did not fail closed");
+  Check(info.address == 0xfffffffffffffffcull, "leaf-address rejection lost its target address");
   put_row(table_b, 0, fn2, static_cast<uint32_t>(fn2), 4);
 
   // A table V# kept live across an earlier call must not be clobbered by that call's callee.
@@ -8275,8 +8330,10 @@ void TestTableFedScalarLeafCalls() {
         "live table V# dependency did not cross the first call");
   put(fn0, {EncodeSMovB32(20, 129), EncodeVop1(0x01, 2, 16), EncodeVop1(0x01, 3, 17),
             EncodeSop1(0x21, 125, 14)});
-  expect_unsupported(shared, shared_call_pcs[0],
-                     "callee clobbering a table V# live across its call was linked");
+  info = expect_unsupported(shared, shared_call_pcs[0], "leaf-clobbers-live",
+                            "callee clobbering a table V# live across its call was linked");
+  Check(info.detail == 20u && info.address == fn0,
+        "live-V# clobber rejection lost the clobbered SGPR index");
   restore_leaves();
 
   // Eight-byte {pc_lo, pc_hi} records use the same lowering without a payload load.
