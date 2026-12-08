@@ -8247,12 +8247,31 @@ void TestTableFedScalarLeafCalls() {
   put_row(table_a, 3, fn0, static_cast<uint32_t>(fn0) | 2u, 3);
   put(table_a + 4u * 16u, {0u, 0u, 0u, 0u});
   put(table_b, {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
-  info = expect_unsupported(caller, call_pcs[1], "table-all-null",
-                            "all-null call table was not rejected");
-  Check(info.address == table_b && info.count == 2u && info.words[0] == 0u && info.words[1] == 0u,
-        "all-null rejection lost its table bounds or first slot");
+  auto null_source = PrepareShaderSource(caller, options);
+  Check(null_source.unsupported_call_pc == UINT32_MAX,
+        "all-null table fixture was rejected before runtime probing");
+  const auto& null_linked = RefreshShaderSource(null_source, runtime);
+  Check(null_source.unsupported_call_pc == UINT32_MAX && null_source.revision == 1u &&
+            null_source.linked && null_source.linked->functions.size() == 2u &&
+            null_source.calls[1].table->candidates.empty(),
+        "all-null table did not link as a fail-closed empty dispatch stub");
+  const auto& null_call = null_linked.instructions[null_source.calls[1].instruction];
+  const auto null_end = std::ranges::find_if(null_linked.instructions, [&](const auto& inst) {
+    return inst.pc == null_call.branch_target;
+  });
+  Check(null_call.opcode == Decoder::Opcode::S_BRANCH &&
+            null_end != null_linked.instructions.end() &&
+            null_end->opcode == Decoder::Opcode::S_ENDPGM,
+        "all-null table call could fall through instead of ending the shader");
+  auto null_ir = TranslateProgram(null_linked, options);
+  IR::ValidateProgram(null_ir.program);
   put_row(table_b, 0, fn2, static_cast<uint32_t>(fn2), 4);
   put_row(table_b, 1, fn0, static_cast<uint32_t>(fn0), 5);
+  (void)RefreshShaderSource(null_source, runtime);
+  Check(null_source.unsupported_call_pc == UINT32_MAX && null_source.revision == 2u &&
+            null_source.linked->functions.size() == 4u &&
+            null_source.calls[1].table->candidates.size() == 2u,
+        "populated call table did not relink after its all-null state");
 
   memory.readable_tables = false;
   info = expect_unsupported(caller, call_pcs[0], "table-read",

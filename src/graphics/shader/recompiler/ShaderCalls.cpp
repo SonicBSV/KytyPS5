@@ -235,11 +235,8 @@ bool ProbeCallTable(TableCall& table, const IR::ResourcePlan& plan, ReadCode&& r
 		}
 		row += rows;
 	}
-	if (table.candidates.empty()) {
-		reject.reason = "table-all-null";
-		reject.words  = {batch[first / 4u], batch[first / 4u + 1u], 0u, 0u};
-		return false;
-	}
+	// An all-null table is still linkable: the empty stub below ends at S_ENDPGM. If the
+	// guest populates it later, the next refresh observes the new candidates and relinks.
 	return true;
 }
 
@@ -820,7 +817,9 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			// An OOB (all-zero) or concurrently invalidated pair must never skip the call silently.
 			const std::array endpgm {0xbf810000u};
 			append(DecodeSynthesized(endpgm, function_pc));
-			EXIT_IF(function_pc != layout.clone_pc.at(layout.addresses.front()));
+			if (!layout.addresses.empty()) {
+				EXIT_IF(function_pc != layout.clone_pc.at(layout.addresses.front()));
+			}
 		} else {
 			linked.decoded.instructions[site.instruction].branch_target =
 			    layout.clone_pc.at(site.address);
