@@ -764,7 +764,8 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			next_pc += bytes;
 		}
 		if (nonfatal && next_pc - caller_end > kMaxLinkedCallBytes) {
-			reject = {.reason = "linked-size", .address = layout.addresses.back(),
+			reject = {.reason = "linked-size",
+			          .address = layout.addresses.empty() ? 0u : layout.addresses.back(),
 			          .size = next_pc - caller_end, .stride = caller_end};
 			return fail_unsupported(site);
 		}
