@@ -1032,6 +1032,7 @@ if(BUILD_TESTING)
 		user_service_tests
 		dlss_tests
 		fsr_tests
+		psml_tests
 	)
 endif()
 
