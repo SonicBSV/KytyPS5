@@ -1296,11 +1296,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 
 	if (stall_trace) {
 		auto& scheduler = m_context.GetCommandScheduler();
-		scheduler.RecordDebugOp(fmt::format(
-		    "draw {}{} vs=0x{:016x} ps=0x{:016x} ps_id=0x{:016x} count={} inst={}", draw.Name(),
-		    args_buffer.first != nullptr || emit.indirect.address != 0 ? "(indirect)" : "",
+		scheduler.RecordDebugOp(
+		    "draw {}{} vs=0x{:016x} ps=0x{:016x} ps_id=0x{:016x} count={} inst={}",
+		    draw.Name(), args_buffer.first != nullptr || emit.indirect.address != 0 ? "(indirect)" : "",
 		    vs_module->info.shader_hash, ps_module != nullptr ? ps_module->info.shader_hash : 0,
-		    ps_module != nullptr ? ps_module->id : 0, draw.index_count, draw.instance_count));
+		    ps_module != nullptr ? ps_module->id : 0, draw.index_count, draw.instance_count);
 		if (debug_dump) {
 			LOGF("GraphicsRenderDrawExec emitted: tick=%" PRIu64 " ps_id=0x%016" PRIx64 "\n",
 			     scheduler.CurrentTick(), ps_module != nullptr ? ps_module->id : 0);

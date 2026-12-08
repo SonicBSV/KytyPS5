@@ -8,10 +8,15 @@
 #include <chrono>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <thread>
 
 using Libs::Graphics::CanSkipEmptyFlush;
 using Libs::Graphics::DebugOpWindow;
+using Libs::Graphics::kDebugHeadOps;
+using Libs::Graphics::kDebugOpTextBytes;
+using Libs::Graphics::kDebugRetainedOps;
+using Libs::Graphics::kDebugTailOps;
 using Libs::Graphics::EmptyFlushState;
 using Libs::Graphics::kSpinInitialNs;
 using Libs::Graphics::kSpinMaxNs;
@@ -146,62 +151,85 @@ static bool CheckSpinPolicy(unsigned& tested) {
 }
 
 static bool CheckDebugOpWindow(unsigned& tested) {
-  // Run 23B hung at op 16 (depthPrePass:Foreground) in a 138-op tick, past the old 12-op head.
-  // Keep 24 head + 40 tail: up to 64 ops stay contiguous, and op 16 is always in the head.
-  for (const uint32_t total : {0u, 1u, 24u, 25u, 64u, 65u, 103u, 138u, 500u}) {
+  // The 23G tick had 126 ops; retain every op without allocating in RecordDebugOp.
+  for (const uint32_t total : {0u, 1u, 24u, 25u, 64u, 65u, 103u, 126u, 128u, 129u,
+                               138u, 500u}) {
     DebugOpWindow window;
     for (uint32_t i = 0; i < total; ++i) {
-      window.Add(std::to_string(i));
+      const auto op = std::to_string(i);
+      window.Add(op);
     }
     const auto snap = window.Take();
-    if (snap.total != total || snap.head.size() + snap.tail.size() > 64u ||
-        snap.head.size() > 24u || snap.tail.size() > 40u) {
-      std::fprintf(stderr, "debug window: bad size for total=%u\n", total);
+    const auto expected_head = total < kDebugHeadOps ? total : kDebugHeadOps;
+    const auto remaining = total - expected_head;
+    const auto expected_tail = remaining < kDebugTailOps ? remaining : kDebugTailOps;
+    const auto expected_tail_first = total - expected_tail;
+    const auto tail_inserted = total > kDebugHeadOps ? total - kDebugHeadOps : 0u;
+    const auto expected_tail_start =
+        expected_tail == kDebugTailOps ? tail_inserted % kDebugTailOps : 0u;
+    if (snap.total != total || snap.head_count != expected_head ||
+        snap.tail_count != expected_tail || snap.tail_first != expected_tail_first ||
+        snap.tail_start != expected_tail_start ||
+        snap.head_count + snap.tail_count > kDebugRetainedOps) {
+      std::fprintf(stderr, "debug window: bad bounds for total=%u\n", total);
       return false;
     }
-    if (total > 16u && (snap.head.size() <= 16u || snap.head[16] != "16")) {
+    if (total > 16u &&
+        (snap.head_count <= 16u || snap.head[16].View() != std::string_view("16"))) {
       std::fprintf(stderr, "debug window: op 16 missing for total=%u\n", total);
       return false;
     }
-    if (total == 0) {
-      if (!snap.last.empty() || !snap.head.empty() || !snap.tail.empty()) {
+    if (total <= kDebugRetainedOps && snap.tail_first != snap.head_count) {
+      std::fprintf(stderr, "debug window: contiguous tick has a gap for total=%u\n", total);
+      return false;
+    }
+    if (total == 0u) {
+      if (!snap.last.View().empty() || snap.head_count != 0u || snap.tail_count != 0u) {
         std::fprintf(stderr, "debug window: empty tick retained ops\n");
         return false;
       }
-    } else if (snap.last != std::to_string(total - 1u)) {
-      std::fprintf(stderr, "debug window: wrong last op for total=%u\n", total);
-      return false;
+    } else {
+      const auto expected = std::to_string(total - 1u);
+      if (snap.last.View() != std::string_view(expected)) {
+        std::fprintf(stderr, "debug window: wrong last op for total=%u\n", total);
+        return false;
+      }
     }
-    for (size_t i = 0; i < snap.head.size(); ++i) {
-      if (snap.head[i] != std::to_string(i)) {
+    for (size_t i = 0; i < snap.head_count; ++i) {
+      const auto expected = std::to_string(i);
+      if (snap.head[i].View() != std::string_view(expected)) {
         std::fprintf(stderr, "debug window: bad head[%zu] for total=%u\n", i, total);
         return false;
       }
     }
-    const uint32_t expected_tail_first = total > 64u ? total - 40u : (total > 24u ? 24u : total);
-    const size_t expected_tail = total > 64u ? 40u : (total > 24u ? total - 24u : 0u);
-    if (snap.tail_first != expected_tail_first || snap.tail.size() != expected_tail ||
-        snap.tail_first < snap.head.size()) {
-      std::fprintf(stderr, "debug window: bad tail bounds for total=%u (first=%u size=%zu)\n",
-                   total, snap.tail_first, snap.tail.size());
-      return false;
-    }
-    for (size_t j = 0; j < snap.tail.size(); ++j) {
-      if (snap.tail[j] != std::to_string(snap.tail_first + j)) {
+    for (size_t j = 0; j < snap.tail_count; ++j) {
+      const auto expected = std::to_string(snap.tail_first + j);
+      if (snap.TailAt(j).View() != std::string_view(expected)) {
         std::fprintf(stderr, "debug window: bad tail[%zu] for total=%u\n", j, total);
         return false;
       }
     }
-    // Take() leaves the window reusable for the next tick.
     window.Add("next");
     const auto next = window.Take();
-    if (next.total != 1u || next.head.size() != 1u || next.head[0] != "next" ||
-        !next.tail.empty()) {
+    if (next.total != 1u || next.head_count != 1u || next.tail_count != 0u ||
+        next.head[0].View() != std::string_view("next")) {
       std::fprintf(stderr, "debug window: state leaked across ticks\n");
       return false;
     }
     ++tested;
   }
+
+  DebugOpWindow window;
+  const std::string long_op(kDebugOpTextBytes + 8u, 'x');
+  window.Add(long_op);
+  const auto truncated_snapshot = window.Take();
+  const auto truncated = truncated_snapshot.last.View();
+  if (truncated.size() != kDebugOpTextBytes - 1u ||
+      truncated.substr(truncated.size() - 3u) != std::string_view("...")) {
+    std::fprintf(stderr, "debug window: long op was not bounded and marked\n");
+    return false;
+  }
+  ++tested;
   return true;
 }
 

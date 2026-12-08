@@ -374,12 +374,12 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	return m_command;
 }
 
-void CommandScheduler::RecordDebugOp(std::string op) {
+void CommandScheduler::RecordDebugOp(std::string_view op) {
 	if (!m_debug_trace) {
 		return;
 	}
 	std::lock_guard lock(m_debug_mutex);
-	m_debug_window.Add(std::move(op));
+	m_debug_window.Add(op);
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
@@ -431,32 +431,20 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	if (m_debug_trace) {
 		const bool     verbose = graphics_debug_dump_enabled();
 		DebugTickTrace trace {};
-		std::string    first_op;
 		std::lock_guard lock(m_debug_mutex);
-		auto window      = m_debug_window.Take();
-		trace.tick       = tick;
-		trace.total_ops  = window.total;
-		trace.tail_first = window.tail_first;
-		trace.ops        = std::move(window.head);
-		trace.tail       = std::move(window.tail);
-		trace.last_op    = std::move(window.last);
-		if (verbose && !trace.ops.empty()) {
-			first_op = trace.ops.front();
-		}
-		if (trace.total_ops != 0) {
-			const auto  total = trace.total_ops;
-			std::string last;
+		trace.tick = tick;
+		trace.ops  = m_debug_window.Take();
+		const auto total = trace.ops.total;
+		if (total != 0) {
 			if (verbose) {
-				last = trace.last_op;
+				LOGF("CommandScheduler::Submit: tick=%" PRIu64 " known=%" PRIu64 " ops=%u "
+				     "first=[%s] last=[%s]\n",
+				     tick, m_master.KnownGpuTick(), total,
+				     trace.ops.head[0].text.data(), trace.ops.last.text.data());
 			}
 			m_debug_ticks.push_back(std::move(trace));
 			while (m_debug_ticks.size() > DebugMaxTicks) {
 				m_debug_ticks.pop_front();
-			}
-			if (verbose) {
-				LOGF("CommandScheduler::Submit: tick=%" PRIu64 " known=%" PRIu64 " ops=%u "
-				     "first=[%s] last=[%s]\n",
-				     tick, m_master.KnownGpuTick(), total, first_op.c_str(), last.c_str());
 			}
 		} else if (verbose) {
 			LOGF("CommandScheduler::Submit: tick=%" PRIu64 " known=%" PRIu64 " ops=0\n", tick,
@@ -487,19 +475,21 @@ void CommandScheduler::ReportStalledTicks(uint64_t waiting_tick, uint64_t known_
 			}
 			found = true;
 			fmt::format_to(std::back_inserter(out), "  tick={} ops={} last=[{}]\n", trace.tick,
-			               trace.total_ops, trace.last_op);
-			for (size_t i = 0; i < trace.ops.size(); ++i) {
-				fmt::format_to(std::back_inserter(out), "    [{}] {}\n", i, trace.ops[i]);
+			               trace.ops.total, trace.ops.last.View());
+			for (uint32_t i = 0; i < trace.ops.head_count; ++i) {
+				fmt::format_to(std::back_inserter(out), "    [{}] {}\n", i,
+				               trace.ops.head[i].View());
 			}
-			if (!trace.tail.empty()) {
-				if (trace.tail_first > trace.ops.size()) {
-					fmt::format_to(std::back_inserter(out),
-					               "    ... {} middle ops omitted (tail below)\n",
-					               trace.tail_first - trace.ops.size());
+			if (trace.ops.tail_count != 0) {
+				if (trace.ops.tail_first > trace.ops.head_count) {
+					fmt::format_to(
+					    std::back_inserter(out),
+					    "    ... {} middle ops omitted (tail below)\n",
+					    trace.ops.tail_first - trace.ops.head_count);
 				}
-				for (size_t j = 0; j < trace.tail.size(); ++j) {
+				for (uint32_t j = 0; j < trace.ops.tail_count; ++j) {
 					fmt::format_to(std::back_inserter(out), "    [{}] {}\n",
-					               trace.tail_first + j, trace.tail[j]);
+					               trace.ops.tail_first + j, trace.ops.TailAt(j).View());
 				}
 			}
 		}

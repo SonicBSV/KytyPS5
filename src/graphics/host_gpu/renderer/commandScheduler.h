@@ -8,13 +8,16 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <fmt/format.h>
 #include <mutex>
 #include <queue>
-#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -46,7 +49,22 @@ public:
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
 	// Attributes emitted draws/dispatches to their tick under --gpu-stall-trace or full dump.
-	void RecordDebugOp(std::string op);
+	void RecordDebugOp(std::string_view op);
+	template <typename... Args>
+	void RecordDebugOp(fmt::format_string<Args...> format, Args&&... args) {
+		if (!m_debug_trace) return;
+		std::array<char, kDebugOpTextBytes> text {};
+		const auto result = fmt::format_to_n(text.data(), text.size() - 1u, format,
+		                                     std::forward<Args>(args)...);
+		auto size = result.size;
+		if (size > text.size() - 1u) {
+			size = text.size() - 1u;
+			text[size - 3u] = '.';
+			text[size - 2u] = '.';
+			text[size - 1u] = '.';
+		}
+		RecordDebugOp(std::string_view(text.data(), size));
+	}
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
@@ -88,12 +106,8 @@ private:
 	};
 
 	struct DebugTickTrace {
-		uint64_t                 tick       = 0;
-		uint32_t                 total_ops  = 0;
-		uint32_t                 tail_first = 0;
-		std::vector<std::string> ops;
-		std::deque<std::string>  tail;
-		std::string              last_op;
+		uint64_t                  tick = 0;
+		DebugOpWindow::Snapshot  ops {};
 	};
 
 	void BeginNext();
