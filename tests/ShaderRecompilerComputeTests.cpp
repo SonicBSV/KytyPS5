@@ -2884,7 +2884,13 @@ public:
             "failed to signal the external timeline semaphore");
     scheduler.Wait(last_blocked_tick);
     m_runtime_context.device.destroySemaphore(external_timeline, nullptr);
+    // Bare Flush() on an unrecorded buffer is skipped by CanSkipEmptyFlush, leaving Current()
+    // on the first spare buffer. Publish two real tick boundaries so BeginNext() advances past
+    // the spare buffers and commits one of the newly completed blocked handles; Shutdown()
+    // waits and drains both deferred callbacks.
+    scheduler.DeferOperation([] {});
     scheduler.Flush();
+    scheduler.DeferOperation([] {});
     scheduler.Flush();
     Require(
         "SchedulerTimeline", "timeline pool reuse",
