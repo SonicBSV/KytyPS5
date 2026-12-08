@@ -912,8 +912,21 @@ void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	g_gpu_resources = resources;
 }
 
+bool AllowsGuestHostAccess(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept {
+	if (g_guest_address_space == nullptr) {
+		return false;
+	}
+	std::shared_lock state(g_memory_state_mutex);
+	return g_guest_address_space->AllowsAccessUnlocked(fault_vaddr, access);
+}
+
 bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept {
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+	// Release the state lock before entering the renderer: fault handling re-arms watchers
+	// through ProtectTransient, which takes g_memory_state_mutex shared itself.
+	if (g_gpu_resources == nullptr || !AllowsGuestHostAccess(access, fault_vaddr)) {
+		return false;
+	}
+	return g_gpu_resources->HandleFault(access, fault_vaddr);
 }
 
 struct PrtAperture {
@@ -2950,6 +2963,18 @@ uint64_t AllocateGuestStackMemory(uint64_t search_addr, uint64_t size, VirtualMe
 	return vaddr;
 }
 
+// Runs under g_memory_operation_mutex before exclusive g_memory_state_mutex: a deferred texture
+// write-back must land before host access is revoked or later host backing writes could race it.
+static void WaitGpuWriteBacksBeforeProtect(uint64_t vaddr, uint64_t size,
+                                           VirtualMemory::Mode mode) {
+	const bool revokes_write =
+	    (static_cast<uint32_t>(mode) & static_cast<uint32_t>(VirtualMemory::Mode::Write)) == 0;
+	if (g_gpu_resources == nullptr || !revokes_write || !IsGpuAddressRange(vaddr, size)) {
+		return;
+	}
+	(void)g_gpu_resources->WaitWriteBacks(vaddr, size);
+}
+
 bool ProtectGuestMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode,
                         VirtualMemory::Mode* old_mode) {
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
@@ -2965,6 +2990,7 @@ bool ProtectGuestMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode,
 		*old_mode = static_cast<VirtualMemory::Mode>(
 		    ranges.front().protection & (PROT_CPU_READ | PROT_CPU_WRITE | PROT_CPU_EXEC));
 	}
+	WaitGpuWriteBacksBeforeProtect(aligned_addr, aligned_size, mode);
 	std::lock_guard state(g_memory_state_mutex);
 	if (!g_guest_address_space->Protect(aligned_addr, aligned_size, mode)) {
 		return false;
@@ -3021,7 +3047,15 @@ static int ProtectMemory(const void* addr, size_t len, int prot) {
 	}
 	// Reserved ranges and holes have nothing to protect.
 	std::vector<VirtualRanges::Range> ranges;
-	g_virtual_ranges->QueryFragments(aligned_addr, aligned_len, &ranges);
+	{
+		std::shared_lock state(g_memory_state_mutex);
+		g_virtual_ranges->QueryFragments(aligned_addr, aligned_len, &ranges);
+	}
+	for (const auto& range: ranges) {
+		if (IsCommittedRangeType(range.type)) {
+			WaitGpuWriteBacksBeforeProtect(range.start, range.size, mode);
+		}
+	}
 	std::lock_guard state(g_memory_state_mutex);
 	for (const auto& range: ranges) {
 		if (!IsCommittedRangeType(range.type)) continue;

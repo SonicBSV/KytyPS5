@@ -4,6 +4,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/pageManager.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -386,6 +387,36 @@ void ExpectHostReadOnly(const char* test, uint64_t address) {
 	      "host protection is not read-only");
 #endif
 }
+
+#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+void ExpectHostAccess(const char* test, uint64_t address, bool read, bool write,
+                      const char* what) {
+#if defined(__linux__)
+	uint64_t value = 0;
+	iovec    local {&value, sizeof(value)};
+	iovec    remote {reinterpret_cast<void*>(address), sizeof(value)};
+	const auto bytes = static_cast<ssize_t>(sizeof(value));
+	const bool got_read = process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == bytes;
+	const bool got_write =
+	    got_read && process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == bytes;
+#else
+	MEMORY_BASIC_INFORMATION info {};
+	const bool queried =
+	    VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != 0;
+	const bool got_read =
+	    queried && (info.Protect == PAGE_READONLY || info.Protect == PAGE_READWRITE ||
+	                info.Protect == PAGE_EXECUTE_READ ||
+	                info.Protect == PAGE_EXECUTE_READWRITE);
+	const bool got_write =
+	    queried && (info.Protect == PAGE_READWRITE || info.Protect == PAGE_EXECUTE_READWRITE);
+#endif
+	if (got_read != read || got_write != write) {
+		std::printf("[host]    %s: %s @0x%016" PRIx64 " r=%d w=%d (want r=%d w=%d)\n", test,
+		            what, address, got_read, got_write, read, write);
+	}
+	Check(test, got_read == read && got_write == write, what);
+}
+#endif
 
 size_t ConfiguredFlexibleMemory(const char* test) {
 	size_t size = 0;
@@ -4818,6 +4849,142 @@ void TestProgramMemoryAllocationAndProtection() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+void TestMprotectComposesWithPageWatchers() {
+	using namespace Libs::LibKernel::Memory;
+	using Libs::Graphics::PageManager;
+	using Mode = Common::VirtualMemory::Mode;
+	const char*     test     = "MprotectComposesWithPageWatchers";
+	constexpr auto  page     = SceKernelPageSize;
+	constexpr auto  host_4k  = uint64_t {0x1000};
+	constexpr int   both     = SceKernelProtCpuRead | SceKernelProtCpuRw;
+	PageManager     pages;
+	const auto      base = MapNamedFlexible(test, 2 * page, both, "watch_compose");
+	auto*           words = reinterpret_cast<uint64_t*>(base);
+	words[0]              = 0x1111;
+	words[host_4k / 8]    = 0x2222;
+
+	// A same-mode guest mprotect over a watched 4 KiB host page must not drop its write watch.
+	pages.UpdatePageWatchers<true, false>(base + host_4k, host_4k);
+	pages.UpdatePageWatchers<true, false>(base + page, page);
+	ExpectHostAccess(test, base + host_4k, true, false, "initial 4 KiB write watch");
+	ExpectHostAccess(test, base + 2 * host_4k, true, true, "unwatched neighbour");
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base), page, both),
+	        "KernelMprotect(unchanged RW)");
+	ExpectHostAccess(test, base + host_4k, true, false, "mprotect(RW) dropped write watch");
+	ExpectHostAccess(test, base + 2 * host_4k, true, true, "mprotect(RW) neighbour");
+
+	// Revoking all guest access and restoring RW must keep the watcher armed throughout.
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base), 2 * page, 0),
+	        "KernelMprotect(NoAccess)");
+	ExpectHostAccess(test, base + host_4k, false, false, "NoAccess over write watch");
+	ExpectHostAccess(test, base + page, false, false, "NoAccess over second watch");
+	const uint64_t patched = 0x4b59545950524f54ull;
+	Check(test, TryWriteBacking(base + host_4k, &patched, sizeof(patched)),
+	      "TryWriteBacking over NoAccess failed");
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base), 2 * page, both),
+	        "KernelMprotect(restore RW)");
+	ExpectHostAccess(test, base + host_4k, true, false, "NoAccess->RW lost 4 KiB watch");
+	ExpectHostAccess(test, base + page, true, false, "NoAccess->RW lost 16 KiB watch");
+	Check(test, words[host_4k / 8] == patched, "backing write over NoAccess was lost");
+
+	// Dropping the last watcher restores each range's base mode: RW on the left, RO on the right.
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base + page), page, SceKernelProtCpuRead),
+	        "KernelMprotect(right RO)");
+	pages.UpdatePageWatchers<false, false>(base + host_4k, host_4k);
+	pages.UpdatePageWatchers<false, false>(base + page, page);
+	ExpectHostAccess(test, base + host_4k, true, true, "unwatch did not restore base RW");
+	ExpectHostAccess(test, base + page, true, false, "unwatch widened base RO to RW");
+	ExpectRange(test, Query(test, base + page), base + page, base + 2 * page, SceKernelProtCpuRead,
+	            1, 0, 0, 1, "watch_compose");
+	CheckOk(test, KernelMunmap(base, 2 * page), "KernelMunmap(watch_compose)");
+
+	// Watchers added while a mapping is NoAccess must not make it readable or writable.
+	const auto none_base = MapNamedFlexible(test, page, both, "watch_noaccess");
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(none_base), page, 0),
+	        "KernelMprotect(initial NoAccess)");
+	ExpectHostAccess(test, none_base, false, false, "NoAccess before watch");
+	pages.UpdatePageWatchers<true, false>(none_base, host_4k);
+	ExpectHostAccess(test, none_base, false, false, "write watch widened NoAccess");
+	pages.UpdatePageWatchers<true, true>(none_base, host_4k);
+	pages.UpdatePageWatchers<false, true>(none_base, host_4k);
+	pages.UpdatePageWatchers<false, false>(none_base, host_4k);
+	ExpectHostAccess(test, none_base, false, false, "unwatch widened NoAccess to RW");
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(none_base), page, both),
+	        "KernelMprotect(noaccess cleanup)");
+	CheckOk(test, KernelMunmap(none_base, page), "KernelMunmap(noaccess cleanup)");
+
+	// Unbacked private runtime mappings compose the same way as backed flexible memory.
+	const auto priv = AllocateRuntimeMemory(0, page, Mode::ReadWrite, "watch_private", false);
+	Check(test, priv != 0, "AllocateRuntimeMemory(watch_private) failed");
+	pages.UpdatePageWatchers<true, false>(priv, page);
+	Check(test, ProtectGuestMemory(priv, page, Mode::Read), "ProtectGuestMemory(RO)");
+	pages.UpdatePageWatchers<false, false>(priv, page);
+	ExpectHostAccess(test, priv, true, false, "private unwatch widened base RO");
+	pages.UpdatePageWatchers<true, false>(priv, page);
+	Check(test, ProtectGuestMemory(priv, page, Mode::ReadWrite), "ProtectGuestMemory(RW)");
+	ExpectHostAccess(test, priv, true, false, "private Protect(RW) dropped write watch");
+	pages.UpdatePageWatchers<false, false>(priv, page);
+	ExpectHostAccess(test, priv, true, true, "private unwatch did not restore RW");
+	Check(test, FreeGuestMemory(priv, page), "FreeGuestMemory(watch_private) failed");
+	Check(test, TestGuestFreeRangeBounds(), "free-range bounds after watcher/protect churn");
+	std::printf("[host]    %-48s ok\n", test);
+}
+#endif
+
+void TestGuestFaultGateUsesBaseProtection() {
+	using namespace Libs::LibKernel::Memory;
+	using Access = Libs::Graphics::PageFaultAccess;
+	using Mode   = Common::VirtualMemory::Mode;
+	const char*    test     = "GuestFaultGateUsesBaseProtection";
+	constexpr auto page     = SceKernelPageSize;
+	constexpr int  both     = SceKernelProtCpuRead | SceKernelProtCpuRw;
+	constexpr int  gpu_rw   = 0x10 | 0x20; // PROT_GPU_READ | PROT_GPU_WRITE
+	Libs::Graphics::PageManager pages;
+
+	const auto base = MapNamedFlexible(test, page, both, "fault_gate");
+	Check(test, !AllowsGuestHostAccess(Access::Read, base + page + 0x1000) &&
+	                !AllowsGuestHostAccess(Access::Write, 0x1000),
+	      "unmapped address passed the guest host-access gate");
+	Check(test, AllowsGuestHostAccess(Access::Read, base + 8) &&
+	                AllowsGuestHostAccess(Access::Write, base + 8) &&
+	                !AllowsGuestHostAccess(Access::Execute, base + 8),
+	      "RW mapping reported wrong base access");
+
+	pages.UpdatePageWatchers<true, false>(base, page);
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base), page, SceKernelProtCpuRead),
+	        "KernelMprotect(RO)");
+	Check(test, AllowsGuestHostAccess(Access::Read, base + 8) &&
+	                !AllowsGuestHostAccess(Access::Write, base + 8),
+	      "RO mapping must not route a guest write fault to GPU watch retry");
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base), page, 0),
+	        "KernelMprotect(NoAccess)");
+	Check(test, !AllowsGuestHostAccess(Access::Read, base + 8) &&
+	                !AllowsGuestHostAccess(Access::Write, base + 8) &&
+	                !AllowsGuestHostAccess(Access::Execute, base + 8),
+	      "NoAccess mapping must not enter GPU fault handling even while watched");
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base), page, gpu_rw),
+	        "KernelMprotect(GPU RW)");
+	Check(test, AllowsGuestHostAccess(Access::Read, base + 8) &&
+	                AllowsGuestHostAccess(Access::Write, base + 8),
+	      "host CPU services guest GPU accesses and needs base read/write");
+	pages.UpdatePageWatchers<false, false>(base, page);
+	CheckOk(test, KernelMunmap(base, page), "KernelMunmap(fault_gate)");
+	Check(test, !AllowsGuestHostAccess(Access::Read, base),
+	      "freed mapping remained in the host-access gate");
+
+	// Loaded Code segments intentionally keep host RW under SetProgramMemoryProtection while
+	// KernelVirtualQuery reports semantic CPU protection; the gate must follow the host mode.
+	const auto code = AllocateProgramMemory(0, page, Mode::ExecuteReadWrite, "fault_gate_code");
+	Check(test, code != 0, "AllocateProgramMemory(fault_gate_code) failed");
+	SetProgramMemoryProtection(code, page, Mode::Read);
+	Check(test, AllowsGuestHostAccess(Access::Read, code) &&
+	                AllowsGuestHostAccess(Access::Write, code),
+	      "code relocation host RW contract changed");
+	Check(test, FreeGuestMemory(code, page), "FreeGuestMemory(fault_gate_code) failed");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestModuleRelocationUsesWritableHostMapping() {
 	const char* test = "ModuleRelocationUsesWritableHostMapping";
 	Check(test, Loader::TestModuleRelocationUsesWritableHostMapping(),
@@ -6390,6 +6557,10 @@ int main(int argc, char** argv) {
 		RunTest(TestFixedReserveReplacesPartialDirectMapping);
 		RunTest(TestMemoryPoolMultiRangeDecommit);
 		RunTest(TestProgramMemoryAllocationAndProtection);
+#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		RunTest(TestMprotectComposesWithPageWatchers);
+#endif
+		RunTest(TestGuestFaultGateUsesBaseProtection);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--backing-transfers-only") == 0) {
@@ -6540,6 +6711,10 @@ int main(int argc, char** argv) {
 	RunTest(TestFragmentedPoolDecommitOnSmallStack);
 	RunTest(TestMemoryPoolCommitDecommitQueryFlags);
 	RunTest(TestProgramMemoryAllocationAndProtection);
+#if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	RunTest(TestMprotectComposesWithPageWatchers);
+#endif
+	RunTest(TestGuestFaultGateUsesBaseProtection);
 	RunTest(TestModuleRelocationUsesWritableHostMapping);
 	RunTest(TestModuleSegmentsUseFlexibleMemory);
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

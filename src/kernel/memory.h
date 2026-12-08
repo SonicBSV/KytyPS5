@@ -154,6 +154,10 @@ bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t siz
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
+// Base host permission of the mapped range (without PageManager watch restrictions): a fault the
+// guest mapping itself forbids is a guest access violation, not a GPU watcher retry.
+[[nodiscard]] bool AllowsGuestHostAccess(Graphics::PageFaultAccess access,
+                                         uint64_t                  fault_vaddr) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 
 int KYTY_SYSV_ABI KernelMapNamedFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags,

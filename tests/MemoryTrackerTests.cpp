@@ -705,10 +705,12 @@ void TestWriteHoldUnchangedSkip() {
             tracker.WriteHoldSnapshotsPeakInUse() == 2,
         "unchanged held pages did not expire back to write watch or leaked slots");
 
-  // Re-entry starts a fresh episode even if the CPU wrote back an old byte value.
+  // Re-entry starts a fresh episode even if the CPU wrote back an old byte value. The expired
+  // pages are read-only until the write fault releases their watch; this harness signals the
+  // fault explicitly instead of installing a process-wide SIGSEGV handler.
   const uint8_t saved = memory[17];
-  memory[17] = saved;
   FastWriteFault(tracker, address + 17, 1, flushes);
+  memory[17] = saved;
   spans = upload_spans(page_size);
   Check(spans.size() == 1 && spans[0].address == address &&
             spans[0].size == page_size,

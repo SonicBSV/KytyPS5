@@ -18,6 +18,35 @@ static bool GuestFreeRangeContains(uint64_t base, uint64_t range_size, uint64_t 
 	return candidate <= range_end && size <= range_end - candidate;
 }
 
+// PageManager restriction per 4 KiB host page; kept separately from the mapping's base host mode
+// so neither guest mprotect nor watcher add/remove can silently widen the other's protection.
+enum class GuestHostWatch : uint8_t { None = 0, Write = 1, Access = 2 };
+
+static constexpr VirtualMemory::Mode ComposeGuestHostMode(VirtualMemory::Mode base,
+                                                          GuestHostWatch      watch) noexcept {
+	const auto bits       = static_cast<uint32_t>(base);
+	const auto read_bit   = static_cast<uint32_t>(VirtualMemory::Mode::Read);
+	const auto write_bit  = static_cast<uint32_t>(VirtualMemory::Mode::Write);
+	const auto exec_bit   = static_cast<uint32_t>(VirtualMemory::Mode::Execute);
+	// Host write mappings are readable on both POSIX and Windows.
+	const bool base_read  = (bits & (read_bit | write_bit)) != 0;
+	const bool base_write = (bits & write_bit) != 0;
+	const bool exec       = (bits & exec_bit) != 0;
+	const bool read       = base_read && watch != GuestHostWatch::Access;
+	const bool write      = base_write && watch == GuestHostWatch::None;
+	// PROT_EXEC alone still permits x86-64 data reads on Linux, so an access watch or a blocked
+	// data permission must drop execute as well rather than leave a readable executable page.
+	if (!read && !write && (watch == GuestHostWatch::Access || base_read || base_write)) {
+		return VirtualMemory::Mode::NoAccess;
+	}
+	if (exec) {
+		return write ? VirtualMemory::Mode::ExecuteReadWrite
+		             : (read ? VirtualMemory::Mode::ExecuteRead : VirtualMemory::Mode::Execute);
+	}
+	return write ? VirtualMemory::Mode::ReadWrite
+	             : (read ? VirtualMemory::Mode::Read : VirtualMemory::Mode::NoAccess);
+}
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 static bool CoalescePlaceholders(uint64_t vaddr, uint64_t size) {
 	return VirtualFree(reinterpret_cast<void*>(vaddr), size,
@@ -476,6 +505,9 @@ public:
 	}
 
 	~GuestAddressSpace() {
+		for (auto& bucket: m_watch) {
+			delete[] bucket.load(std::memory_order_relaxed);
+		}
 		delete m_backing;
 		m_backing = nullptr;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -592,13 +624,45 @@ public:
 	}
 
 	bool Protect(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
-		return ProtectMappedUnlocked(vaddr, size, mode);
+		SetBaseModeUnlocked(vaddr, size, mode);
+		return ApplyEffectiveUnlocked(vaddr, size);
 	}
 
-	// Tracker protections only read m_mapped; the page tracker orders them per page.
-	bool ProtectTransient(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	// Tracker protections update per-page watch bytes and only read m_mapped; buckets were
+	// allocated when the range was committed, and PageManager orders watch changes per page.
+	bool ProtectTransient(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) noexcept {
+		const auto start = vaddr & ~WatchPageMask;
+		const auto end   = (vaddr + size + WatchPageMask) & ~WatchPageMask;
+		if (size == 0 || end <= start) {
+			return true;
+		}
+		GuestHostWatch watch = GuestHostWatch::None;
+		if (mode == VirtualMemory::Mode::NoAccess) {
+			watch = GuestHostWatch::Access;
+		} else if (mode == VirtualMemory::Mode::Read || mode == VirtualMemory::Mode::ExecuteRead) {
+			watch = GuestHostWatch::Write;
+		}
 		std::shared_lock state(g_memory_state_mutex);
-		return ProtectMappedUnlocked(vaddr, size, mode);
+		StoreWatchUnlocked(start, end - start, watch);
+		return ApplyTransientUnlocked(start, end - start, watch);
+	}
+
+	[[nodiscard]] bool AllowsAccessUnlocked(uint64_t vaddr,
+	                                        Graphics::PageFaultAccess access) const noexcept {
+		const auto it = FindMappedContainingUnlocked(vaddr);
+		if (it == m_mapped.end()) {
+			return false;
+		}
+		const auto bits      = static_cast<uint32_t>(it->second.base_mode);
+		const auto read_bit  = static_cast<uint32_t>(VirtualMemory::Mode::Read);
+		const auto write_bit = static_cast<uint32_t>(VirtualMemory::Mode::Write);
+		const auto exec_bit  = static_cast<uint32_t>(VirtualMemory::Mode::Execute);
+		switch (access) {
+			case Graphics::PageFaultAccess::Read: return (bits & (read_bit | write_bit)) != 0;
+			case Graphics::PageFaultAccess::Write: return (bits & write_bit) != 0;
+			case Graphics::PageFaultAccess::Execute: return (bits & exec_bit) != 0;
+		}
+		return false;
 	}
 
 	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
@@ -619,8 +683,12 @@ public:
 		                           ? VirtualMemory::Mode::ExecuteReadWrite
 		                           : VirtualMemory::Mode::ReadWrite;
 		if (m_backing->MapFixed(vaddr, size, backing_offset, host_mode, failure_reason)) {
-			if (!replacing) {
-				AddMappedUnlocked(vaddr, size, MappingType::Backing);
+			if (replacing) {
+				SetBaseModeUnlocked(vaddr, size, host_mode);
+				ClearWatchUnlocked(vaddr, size);
+			} else {
+				EnsureWatchUnlocked(vaddr, size);
+				AddMappedUnlocked(vaddr, size, MappingType::Backing, host_mode);
 			}
 			return true;
 		}
@@ -636,6 +704,7 @@ public:
 		}
 		m_backing->Unmap(vaddr, size);
 		RemoveMappedUnlocked(vaddr, size);
+		ClearWatchUnlocked(vaddr, size);
 		AddFreeUnlocked(vaddr, size);
 		return true;
 	}
@@ -669,11 +738,13 @@ public:
 			AddFreeUnlocked(vaddr, size);
 			return false;
 		}
-		AddMappedUnlocked(vaddr, size, MappingType::Private);
+		EnsureWatchUnlocked(vaddr, size);
+		AddMappedUnlocked(vaddr, size, MappingType::Private, host_mode);
 		return true;
 #else
 		if (VirtualMemory::Protect(vaddr, size, host_mode)) {
-			AddMappedUnlocked(vaddr, size, MappingType::Private);
+			EnsureWatchUnlocked(vaddr, size);
+			AddMappedUnlocked(vaddr, size, MappingType::Private, host_mode);
 			return true;
 		}
 		AddFreeUnlocked(vaddr, size);
@@ -710,6 +781,7 @@ public:
 		}
 #endif
 		RemoveMappedUnlocked(vaddr, size);
+		ClearWatchUnlocked(vaddr, size);
 		AddFreeUnlocked(vaddr, size);
 		return true;
 	}
@@ -747,10 +819,18 @@ private:
 	enum class MappingType { Backing, Private };
 
 	struct MappedRegion {
-		uint64_t    vaddr = 0;
-		uint64_t    size  = 0;
-		MappingType type  = MappingType::Private;
+		uint64_t            vaddr     = 0;
+		uint64_t            size      = 0;
+		MappingType         type      = MappingType::Private;
+		VirtualMemory::Mode base_mode = VirtualMemory::Mode::ReadWrite;
 	};
+
+	static constexpr uint64_t WatchPageBits    = 12;
+	static constexpr uint64_t WatchPageMask    = (uint64_t {1} << WatchPageBits) - 1u;
+	static constexpr uint64_t WatchBucketPages = uint64_t {1} << 18u; // 1 GiB of guest VA
+	static constexpr uint64_t WatchBucketCount =
+	    ((kExtendedMemoryBase + kExtendedMemorySize) >> WatchPageBits) / WatchBucketPages;
+	static_assert((uint64_t {1} << WatchPageBits) == Graphics::TRACKER_PAGE_SIZE);
 
 	static constexpr uint64_t PageSize() { return 0x4000; }
 
@@ -767,24 +847,148 @@ private:
 		return (value & (PageSize() - 1u)) == 0;
 	}
 
-	bool ProtectMappedUnlocked(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	[[nodiscard]] GuestHostWatch LoadWatch(uint64_t page) const noexcept {
+		const auto index = page / WatchBucketPages;
+		if (index >= WatchBucketCount) {
+			return GuestHostWatch::None;
+		}
+		const auto* entries = m_watch[index].load(std::memory_order_acquire);
+		return entries != nullptr
+		           ? entries[page % WatchBucketPages].load(std::memory_order_relaxed)
+		           : GuestHostWatch::None;
+	}
+
+	// Map/commit path (exclusive state lock): buckets exist before any watcher can see the range.
+	void EnsureWatchUnlocked(uint64_t vaddr, uint64_t size) {
+		for (auto page = vaddr >> WatchPageBits; page < (vaddr + size) >> WatchPageBits; ++page) {
+			auto& bucket  = m_watch[page / WatchBucketPages];
+			auto* entries = bucket.load(std::memory_order_relaxed);
+			if (entries == nullptr) {
+				entries = new std::atomic<GuestHostWatch>[WatchBucketPages] {};
+				bucket.store(entries, std::memory_order_release);
+			}
+			entries[page % WatchBucketPages].store(GuestHostWatch::None, std::memory_order_relaxed);
+		}
+	}
+
+	void ClearWatchUnlocked(uint64_t vaddr, uint64_t size) noexcept {
+		for (auto page = vaddr >> WatchPageBits; page < (vaddr + size) >> WatchPageBits; ++page) {
+			const auto index = page / WatchBucketPages;
+			if (index >= WatchBucketCount) {
+				continue;
+			}
+			auto* entries = m_watch[index].load(std::memory_order_relaxed);
+			if (entries != nullptr) {
+				entries[page % WatchBucketPages].store(GuestHostWatch::None,
+				                                       std::memory_order_relaxed);
+			}
+		}
+	}
+
+	// Fault/tracker path (shared state lock): no allocation and no m_mapped mutation.
+	void StoreWatchUnlocked(uint64_t vaddr, uint64_t size, GuestHostWatch watch) noexcept {
+		for (auto page = vaddr >> WatchPageBits; page < (vaddr + size) >> WatchPageBits; ++page) {
+			const auto index = page / WatchBucketPages;
+			if (index >= WatchBucketCount) {
+				continue;
+			}
+			auto* entries = m_watch[index].load(std::memory_order_acquire);
+			if (entries != nullptr) {
+				entries[page % WatchBucketPages].store(watch, std::memory_order_relaxed);
+			}
+		}
+	}
+
+	struct ProtectRun {
+		uint64_t            start = 0;
+		uint64_t            stop  = 0;
+		VirtualMemory::Mode mode  = VirtualMemory::Mode::NoAccess;
+
+		bool Flush() noexcept {
+			if (start == stop) {
+				return true;
+			}
+			if (!VirtualMemory::Protect(start, stop - start, mode)) {
+				return false;
+			}
+			start = stop = 0;
+			return true;
+		}
+
+		bool Push(uint64_t page_start, uint64_t page_stop, VirtualMemory::Mode page_mode) noexcept {
+			if (page_start >= page_stop) {
+				return true;
+			}
+			if (start == stop) {
+				start = page_start;
+				stop  = page_stop;
+				mode  = page_mode;
+				return true;
+			}
+			if (stop == page_start && mode == page_mode) {
+				stop = page_stop;
+				return true;
+			}
+			if (!Flush()) {
+				return false;
+			}
+			start = page_start;
+			stop  = page_stop;
+			mode  = page_mode;
+			return true;
+		}
+	};
+
+	// Base protection changed over [vaddr, vaddr + size): compose each region's new base mode
+	// with any live 4 KiB watchers so mprotect neither drops a watch nor leaves stale extra bits.
+	bool ApplyEffectiveUnlocked(uint64_t vaddr, uint64_t size) const noexcept {
 		const auto end = vaddr + size;
 		auto       it  = m_mapped.upper_bound(vaddr);
 		if (it != m_mapped.begin()) {
 			--it;
 		}
+		ProtectRun run;
+		for (; it != m_mapped.end() && it->second.vaddr < end; ++it) {
+			const auto& region = it->second;
+			auto        start  = std::max(vaddr, region.vaddr);
+			const auto  stop   = std::min(end, region.vaddr + region.size);
+			while (start < stop) {
+				const auto mode =
+				    ComposeGuestHostMode(region.base_mode, LoadWatch(start >> WatchPageBits));
+				auto next = std::min(stop, (start | WatchPageMask) + 1u);
+				while (next < stop &&
+				       ComposeGuestHostMode(region.base_mode, LoadWatch(next >> WatchPageBits)) ==
+				           mode) {
+					next = std::min(stop, (next | WatchPageMask) + 1u);
+				}
+				if (!run.Push(start, next, mode)) {
+					return false;
+				}
+				start = next;
+			}
+		}
+		return run.Flush();
+	}
+
+	// Every page in [vaddr, vaddr + size) just received `watch`, so each mapped intersection has
+	// one effective mode; adjacent regions with the same result share one host syscall.
+	bool ApplyTransientUnlocked(uint64_t vaddr, uint64_t size,
+	                            GuestHostWatch watch) const noexcept {
+		const auto end = vaddr + size;
+		auto       it  = m_mapped.upper_bound(vaddr);
+		if (it != m_mapped.begin()) {
+			--it;
+		}
+		ProtectRun run;
 		for (; it != m_mapped.end() && it->second.vaddr < end; ++it) {
 			const auto& region      = it->second;
 			const auto  range_start = std::max(vaddr, region.vaddr);
 			const auto  range_end   = std::min(end, region.vaddr + region.size);
-			if (range_start >= range_end) {
-				continue;
-			}
-			if (!VirtualMemory::Protect(range_start, range_end - range_start, mode)) {
+			if (!run.Push(range_start, range_end, ComposeGuestHostMode(region.base_mode, watch))) {
 				return false;
 			}
 		}
-		return true;
+		return run.Flush();
 	}
 
 	bool ConsumeUnlocked(uint64_t vaddr, uint64_t size) {
@@ -796,7 +1000,8 @@ private:
 		return true;
 	}
 
-	std::map<uint64_t, MappedRegion>::iterator FindMappedContainingUnlocked(uint64_t vaddr) {
+	std::map<uint64_t, MappedRegion>::const_iterator FindMappedContainingUnlocked(
+	    uint64_t vaddr) const {
 		auto next = m_mapped.upper_bound(vaddr);
 		if (next == m_mapped.begin()) {
 			return m_mapped.end();
@@ -805,7 +1010,7 @@ private:
 		return vaddr < it->second.vaddr + it->second.size ? it : m_mapped.end();
 	}
 
-	bool ContainsMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type) {
+	bool ContainsMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type) const {
 		const auto end     = vaddr + size;
 		auto       current = vaddr;
 		while (current < end) {
@@ -853,27 +1058,71 @@ private:
 		std::memset(destination + (cursor - vaddr), 0, end - cursor);
 	}
 
-	void AddMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type) {
-		m_mapped.emplace(vaddr, MappedRegion {vaddr, size, type});
+	static bool Mergeable(const MappedRegion& left, const MappedRegion& right) {
+		return left.vaddr + left.size == right.vaddr && left.type == right.type &&
+		       left.base_mode == right.base_mode;
+	}
+
+	void SplitMappedAtUnlocked(uint64_t addr) {
+		auto it = m_mapped.upper_bound(addr);
+		if (it == m_mapped.begin()) {
+			return;
+		}
+		--it;
+		const auto original = it->second;
+		if (addr <= original.vaddr || addr >= original.vaddr + original.size) {
+			return;
+		}
+		it->second.size = addr - original.vaddr;
+		m_mapped.emplace(addr, MappedRegion {addr, original.vaddr + original.size - addr,
+		                                     original.type, original.base_mode});
+	}
+
+	void CoalesceMappedUnlocked(uint64_t vaddr) {
+		auto it = m_mapped.lower_bound(vaddr);
+		if (it == m_mapped.end()) {
+			return;
+		}
+		if (it != m_mapped.begin()) {
+			auto prev = std::prev(it);
+			if (Mergeable(prev->second, it->second)) {
+				prev->second.size += it->second.size;
+				it = m_mapped.erase(it);
+				it = prev;
+			}
+		}
+		auto next = std::next(it);
+		while (next != m_mapped.end() && Mergeable(it->second, next->second)) {
+			it->second.size += next->second.size;
+			next = m_mapped.erase(next);
+		}
+	}
+
+	void SetBaseModeUnlocked(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+		if (size == 0) {
+			return;
+		}
+		const auto end = vaddr + size;
+		SplitMappedAtUnlocked(vaddr);
+		SplitMappedAtUnlocked(end);
+		for (auto it = m_mapped.lower_bound(vaddr);
+		     it != m_mapped.end() && it->second.vaddr < end; ++it) {
+			it->second.base_mode = mode;
+		}
+		CoalesceMappedUnlocked(vaddr);
+	}
+
+	void AddMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type,
+	                       VirtualMemory::Mode base_mode) {
+		m_mapped.emplace(vaddr, MappedRegion {vaddr, size, type, base_mode});
+		CoalesceMappedUnlocked(vaddr);
 	}
 
 	void RemoveMappedUnlocked(uint64_t vaddr, uint64_t size) {
-		const auto end     = vaddr + size;
-		auto       current = vaddr;
-		while (current < end) {
-			const auto it           = FindMappedContainingUnlocked(current);
-			const auto original     = it->second;
-			const auto original_end = original.vaddr + original.size;
-			const auto part_end     = std::min(end, original_end);
-			m_mapped.erase(it);
-			if (original.vaddr < current) {
-				AddMappedUnlocked(original.vaddr, current - original.vaddr, original.type);
-			}
-			if (part_end < original_end) {
-				AddMappedUnlocked(part_end, original_end - part_end, original.type);
-			}
-			current = part_end;
-		}
+		const auto end = vaddr + size;
+		SplitMappedAtUnlocked(vaddr);
+		SplitMappedAtUnlocked(end);
+		m_mapped.erase(m_mapped.lower_bound(vaddr), m_mapped.lower_bound(end));
 	}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -1158,6 +1407,7 @@ private:
 	std::map<uint64_t, uint64_t>               m_free;
 	std::map<uint64_t, MappedRegion>            m_mapped;
 	std::vector<std::pair<uint64_t, uint64_t>> m_owned;
-	uint64_t                                   m_granularity = 0x10000;
-	GuestBackingStore*                         m_backing     = nullptr;
+	std::array<std::atomic<std::atomic<GuestHostWatch>*>, WatchBucketCount> m_watch {};
+	uint64_t                m_granularity = 0x10000;
+	GuestBackingStore*      m_backing     = nullptr;
 };
