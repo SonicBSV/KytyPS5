@@ -9744,6 +9744,280 @@ void TestSynthesizedBufferStore() {
              "synthesized V# atomic was accepted without a bound descriptor");
 }
 
+void TestNativeLaneSpillImageProvenance() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  enum class Hazard {
+    None,
+    OtherLaneWrite,
+    OtherVgprWrite,
+    MovRelAbove,
+    FullVgprWrite,
+    WideValuLowHalf,
+    WideValuHighHalf,
+    WideBufferLoad,
+    MovRelOverlap,
+    DynamicReadLane,
+    DynamicWriteLane,
+    DifferentSgpr,
+    NegatedSgpr,
+    EntryBypass,
+  };
+  struct Case {
+    const char *name;
+    Hazard hazard;
+    bool accepted;
+    bool scalar_load = false;
+    uint32_t wave_size = 64;
+    uint32_t write_lane = 1;
+    uint32_t read_lane = 1;
+  };
+  const std::array cases{
+      Case{"spill clobber restore", Hazard::None, true},
+      Case{"other lane write is transparent", Hazard::OtherLaneWrite, true},
+      Case{"other vgpr write is transparent", Hazard::OtherVgprWrite, true},
+      Case{"movreld above vgpr is transparent", Hazard::MovRelAbove, true},
+      Case{"scalar load behind restore", Hazard::None, true, true},
+      Case{"wave32 lane mask", Hazard::None, true, false, 32, 33, 1},
+      Case{"full vgpr clobber", Hazard::FullVgprWrite, false},
+      Case{"wide valu low half clobber", Hazard::WideValuLowHalf, false},
+      Case{"wide valu high half clobber", Hazard::WideValuHighHalf, false},
+      Case{"wide buffer load clobber", Hazard::WideBufferLoad, false},
+      Case{"movreld overlap", Hazard::MovRelOverlap, false},
+      Case{"dynamic read lane", Hazard::DynamicReadLane, false},
+      Case{"dynamic write lane", Hazard::DynamicWriteLane, false},
+      Case{"mismatched lane", Hazard::None, false, false, 64, 1, 2},
+      Case{"different sgpr", Hazard::DifferentSgpr, false},
+      Case{"negated sgpr", Hazard::NegatedSgpr, false},
+      Case{"entry bypasses spill", Hazard::EntryBypass, false},
+  };
+  const auto sgpr = [](uint32_t reg) {
+    Decoder::Operand op;
+    op.kind = Decoder::OperandKind::Sgpr;
+    op.reg = reg;
+    return op;
+  };
+  const auto vgpr = [](uint32_t reg) {
+    Decoder::Operand op;
+    op.kind = Decoder::OperandKind::Vgpr;
+    op.reg = reg;
+    return op;
+  };
+  const auto lane = [](uint32_t value) {
+    Decoder::Operand op;
+    op.kind = Decoder::OperandKind::IntegerInlineConstant;
+    op.value = value;
+    op.signed_val = static_cast<int32_t>(value);
+    return op;
+  };
+  for (const auto &test : cases) {
+    Fixture fixture;
+    fixture.program.wave_size = test.wave_size;
+    fixture.compute_info.wave_size = test.wave_size;
+    auto *entry = fixture.block;
+    auto *spill = fixture.AddBlock();
+    auto *restore = fixture.AddBlock();
+    auto *merge = fixture.AddBlock();
+
+    Decoder::Program decoded;
+    const auto add_inst = [&](Decoder::Instruction inst) {
+      inst.word_count = 1;
+      decoded.instructions.push_back(inst);
+    };
+    const auto add_s0_write = [&](uint32_t pc) {
+      fixture.program.scalar_writes.push_back(
+          {pc, static_cast<ScalarReg>(0), nullptr, {}});
+    };
+    Value entry_d0;
+    if (test.scalar_load) {
+      add_inst({.pc = 0x04u, .family = Decoder::Family::SMEM,
+                .opcode = Decoder::Opcode::S_LOAD_DWORD, .dst = sgpr(0)});
+      add_s0_write(0x04u);
+      MemoryInfo memory;
+      memory.kind = ResourceKind::ScalarAddress;
+      memory.offset = 0x1c0u;
+      memory.component_index = 0;
+      entry_d0 = fixture.Emit(
+          ValueOpcode::LoadAddressU32,
+          {fixture.Address(fixture.UserData(14), fixture.UserData(15), 0x04u),
+           Value(0u), Value(0u), Value(true)},
+          fixture.AddMemory(memory, 0x04u), entry);
+    } else {
+      entry_d0 = fixture.UserData(0);
+    }
+    std::array<Value, 8> words{entry_d0};
+    for (uint32_t i = 1; i < words.size(); ++i) words[i] = fixture.UserData(i);
+
+    Decoder::Operand write_source = sgpr(test.hazard == Hazard::DifferentSgpr ? 4u : 0u);
+    write_source.negate = test.hazard == Hazard::NegatedSgpr;
+    add_inst({.pc = 0x10u, .family = Decoder::Family::VOP3,
+              .opcode = Decoder::Opcode::V_WRITELANE_B32, .dst = vgpr(38),
+              .src0 = write_source,
+              .src1 = test.hazard == Hazard::DynamicWriteLane ? vgpr(0)
+                                                              : lane(test.write_lane)});
+    switch (test.hazard) {
+    case Hazard::OtherLaneWrite:
+      add_inst({.pc = 0x14u, .family = Decoder::Family::VOP3,
+                .opcode = Decoder::Opcode::V_WRITELANE_B32, .dst = vgpr(38),
+                .src0 = sgpr(9), .src1 = lane((test.read_lane + 1u) % test.wave_size)});
+      break;
+    case Hazard::OtherVgprWrite:
+      add_inst({.pc = 0x14u, .family = Decoder::Family::VOP1,
+                .opcode = Decoder::Opcode::V_MOV_B32, .dst = vgpr(39), .src0 = vgpr(0)});
+      break;
+    case Hazard::MovRelAbove:
+    case Hazard::MovRelOverlap:
+      add_inst({.pc = 0x14u, .family = Decoder::Family::VOP1,
+                .opcode = Decoder::Opcode::V_MOVRELD_B32,
+                .dst = vgpr(test.hazard == Hazard::MovRelAbove ? 39u : 38u),
+                .src0 = vgpr(0)});
+      break;
+    case Hazard::FullVgprWrite:
+      add_inst({.pc = 0x14u, .family = Decoder::Family::VOP1,
+                .opcode = Decoder::Opcode::V_MOV_B32, .dst = vgpr(38), .src0 = vgpr(0)});
+      break;
+    case Hazard::WideValuLowHalf:
+    case Hazard::WideValuHighHalf:
+      add_inst({.pc = 0x14u, .family = Decoder::Family::VOP3,
+                .opcode = Decoder::Opcode::V_ADD_F64,
+                .dst = vgpr(test.hazard == Hazard::WideValuLowHalf ? 37u : 38u),
+                .src0 = vgpr(0), .src1 = vgpr(2)});
+      break;
+    case Hazard::WideBufferLoad: {
+      Decoder::Instruction load{.pc = 0x14u, .family = Decoder::Family::MUBUF,
+                                .opcode = Decoder::Opcode::BUFFER_LOAD_DWORDX4,
+                                .dst = vgpr(36)};
+      load.data_dwords = 4;
+      add_inst(load);
+      break;
+    }
+    default: break;
+    }
+    // Intermediate V_READLANE clobbers s0 without writing v38, as in BVH ray traversal.
+    add_inst({.pc = 0x18u, .family = Decoder::Family::VOP3,
+              .opcode = Decoder::Opcode::V_READLANE_B32, .dst = sgpr(0),
+              .src0 = vgpr(38), .src1 = lane(0)});
+    add_s0_write(0x18u);
+    add_inst({.pc = 0x20u, .family = Decoder::Family::VOP3,
+              .opcode = Decoder::Opcode::V_READLANE_B32, .dst = sgpr(0),
+              .src0 = vgpr(38),
+              .src1 = test.hazard == Hazard::DynamicReadLane ? vgpr(1)
+                                                             : lane(test.read_lane)});
+    add_s0_write(0x20u);
+    add_inst({.pc = 0x30u, .family = Decoder::Family::MIMG,
+              .opcode = Decoder::Opcode::IMAGE_SAMPLE, .dst = vgpr(4)});
+
+    const auto local = fixture.Emit(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)}, 0, entry);
+    const auto active = fixture.Emit(ValueOpcode::INotEqual32, {local, Value(0u)}, 0, entry);
+    const auto v38 = fixture.Emit(ValueOpcode::GetVectorRegister,
+                                  {Value(static_cast<VectorReg>(38))}, 0, spill);
+    const auto restored = fixture.Emit(ValueOpcode::ReadLane, {v38, Value(test.read_lane)},
+                                       0, restore);
+    Value carried = restored;
+    const bool bypass = test.hazard == Hazard::EntryBypass;
+    if (bypass) {
+      auto &inner = restore->AppendNewInst(ValueOpcode::Phi, {},
+                                           static_cast<uint64_t>(Type::U32));
+      inner.AddPhiOperand(spill, restored);
+      inner.AddPhiOperand(entry, Value(0u));
+      carried = Value(&inner);
+    }
+    auto &phi = merge->AppendNewInst(ValueOpcode::Phi, {},
+                                     static_cast<uint64_t>(Type::U32));
+    phi.AddPhiOperand(restore, carried);
+    if (!bypass) phi.AddPhiOperand(entry, entry_d0);
+    words[0] = Value(&phi);
+
+    entry->SetCondition(active);
+    entry->AddBranch(spill);
+    entry->AddBranch(bypass ? restore : merge);
+    entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                         .true_block = spill, .false_block = bypass ? restore : merge};
+    spill->AddBranch(restore);
+    spill->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = restore};
+    restore->AddBranch(merge);
+    restore->terminator = {.kind = CFG::TerminatorKind::Branch, .true_block = merge};
+    merge->terminator = {.kind = CFG::TerminatorKind::Return};
+
+    CFG::Graph native_cfg;
+    native_cfg.entry_block = 0;
+    native_cfg.blocks.resize(4);
+    const std::array<std::pair<uint32_t, uint32_t>, 4> ranges{
+        std::pair{0x00u, 0x10u}, std::pair{0x10u, 0x20u},
+        std::pair{0x20u, 0x28u}, std::pair{0x28u, 0x34u}};
+    for (uint32_t i = 0; i < 4; ++i) {
+      native_cfg.blocks[i].id = i;
+      native_cfg.blocks[i].start_pc = ranges[i].first;
+      native_cfg.blocks[i].end_pc = ranges[i].second;
+    }
+    native_cfg.blocks[0].successors = {1u, bypass ? 2u : 3u};
+    native_cfg.blocks[1].predecessors = {0u};
+    native_cfg.blocks[1].successors = {2u};
+    native_cfg.blocks[2].predecessors = bypass ? std::vector<uint32_t>{1u, 0u}
+                                               : std::vector<uint32_t>{1u};
+    native_cfg.blocks[2].successors = {3u};
+    native_cfg.blocks[3].predecessors = bypass ? std::vector<uint32_t>{2u}
+                                               : std::vector<uint32_t>{2u, 0u};
+
+    const auto image = fixture.Emit(
+        ValueOpcode::GetImageResource,
+        {words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]},
+        MemoryFlags{0, 0x30u}, merge);
+    const auto sampler = fixture.Sampler({Value(0u), Value(0u), Value(0u), Value(0u)});
+    MemoryInfo sample_memory;
+    sample_memory.kind = ResourceKind::Image;
+    sample_memory.image_dimension = Decoder::ImageDimension::Dim2D;
+    const auto sampled = fixture.Emit(
+        ValueOpcode::ImageSampleRaw, {image, sampler, fixture.ImageAddress(), active},
+        fixture.AddMemory(sample_memory, 0x30u), merge);
+    fixture.Emit(ValueOpcode::ReferenceU32,
+                 {fixture.Emit(ValueOpcode::CompositeExtractU32x4,
+                               {sampled, Value(0u)}, 0, merge)}, 0, merge);
+
+    const auto track = [&] {
+      TrackResources(fixture.program, decoded, native_cfg,
+                     {.compute = &fixture.compute_info});
+    };
+    if (!test.accepted) {
+      CheckFatal(track, "dword 0 is not a valid runtime value", test.name);
+      continue;
+    }
+    track();
+    const auto plan = ExtractResourcePlan(fixture.program);
+    Check(plan.info.images.size() == 1u && !plan.descriptor_sources.empty(), test.name);
+    const auto &source = plan.descriptor_sources[plan.info.images[0].source];
+    const auto *d0 = source.dwords[0].TryInstruction();
+    Check(d0 != nullptr, test.name);
+    if (!test.scalar_load) {
+      Check(d0->GetOpcode() == ValueOpcode::GetUserData &&
+                RegIndex(d0->Arg(0).ScalarRegister()) == 0u && plan.srt_reads.empty(),
+            test.name);
+      continue;
+    }
+    Check(plan.srt_plan_complete && plan.srt_reads.size() == 1u &&
+              std::ranges::any_of(plan.srt_reads, [&](const SrtRead &read) {
+                return read.value.Resolve() == source.dwords[0].Resolve();
+              }),
+          "restored scalar load was not planned as an SRT read");
+    std::array<uint32_t, 16> user_data{};
+    user_data[14] = 0x1000u;
+    TestMemory memory;
+    memory.words = {0x20u, 75u << 20u, 3u | (3u << 14u),
+                    Libs::Graphics::DstSel(4, 5, 6, 7) | (9u << 28u), 0u, 0u, 0u, 0u};
+    memory.base = 0x11c0u;
+    FakeGuestMemory fake(ReadTestMemory, &memory);
+    SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                       .read_specialization_memory = ReadTestMemory};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    Check(MaterializeResources(plan, runtime, snapshot, specialization),
+          "restored scalar load failed materialization");
+    Check(memory.reads == 1u && snapshot.images.size() == 1u,
+          "restored scalar load did not bind one image from one SRT read");
+  }
+}
+
 int main() {
   try {
     const auto Run = [](const char *name, auto test) {
@@ -9832,6 +10106,7 @@ int main() {
     Run("resource limit", TestResourceLimitIsTransactional);
     Run("malformed memory kinds", TestMalformedMemoryKindsRejected);
     Run("synthesized buffer store", TestSynthesizedBufferStore);
+    Run("native lane spill image provenance", TestNativeLaneSpillImageProvenance);
   } catch (const std::exception &exception) {
     std::cerr << "resource tracking test failed: " << exception.what() << '\n';
     return 1;

@@ -11567,6 +11567,141 @@ void CheckFlattenedReadSlots(const ShaderRecompiler::IR::Program &program,
   }
 }
 
+void TestStructuredLaneSpillImagePlan() {
+  using namespace ShaderRecompiler;
+  // PPSA23566 CS 381e5c5be26fe17d spills T# dword 0 (s0) to v38 lane 1 before BVH
+  // traversal, clobbers s0 from lane 0 in an inner loop, and restores s0 from lane 1.
+  std::vector<uint32_t> code{
+      EncodeVop1(0x01, 10, 256),   // v_mov_b32 v10, v0 (runtime lane id)
+      0xf40c0003u, 0xfa0001c0u,    // s_load_dwordx8 s[0:7], s[6:7], offset=0x1c0
+  };
+  const size_t outer_header = code.size();
+  const size_t outer_branch = outer_header + 1u;
+  code.push_back(EncodeVopc(0xd5, 128, 10)); // outer: v_cmpx_ne_u32 exec, 0, v10
+  code.push_back(EncodeSopp(0x08, 0));       // s_cbranch_execz sample (patched below)
+  code.push_back(0xbf0d926au);               // s_bitcmp1_b32 vcc_lo, 18
+  code.push_back(EncodeSopp(0x05, 1));       // s_cbranch_scc1 spill
+  code.push_back(0xbf920001u);               // s_trap 1
+  code.push_back(0xd7610026u);               // spill: v_writelane_b32 v38, s0, 1
+  code.push_back(0x00010200u);
+  const size_t loop_word = code.size();
+  code.push_back(0xd7600000u);
+  code.push_back(0x00010126u);               // loop: v_readlane_b32 s0, v38, 0
+  code.push_back(EncodeVopc(0xd5, 128, 10)); // v_cmpx_ne_u32 exec, 0, v10
+  const size_t continue_branch = code.size();
+  code.push_back(EncodeSopp(0x09, 0));       // s_cbranch_execnz latch (patched below)
+  code.push_back(EncodeVop1(0x01, 20, 256)); // v_mov_b32 v20, v0
+  const size_t latch_word = code.size();
+  code.push_back(EncodeVopc(0xd5, 128, 10)); // latch: v_cmpx_ne_u32 exec, 0, v10
+  const size_t back_branch = code.size();
+  code.push_back(EncodeSopp(0x09, 0));       // s_cbranch_execnz loop (patched below)
+  code.push_back(EncodeVop1(0x01, 20, 256)); // v_mov_b32 v20, v0
+  const size_t early_branch = code.size();
+  code.push_back(EncodeVopc(0xd5, 128, 20)); // v_cmpx_ne_u32 exec, 0, v20
+  code.push_back(EncodeSopp(0x09, 0));       // s_cbranch_execnz early_out (patched below)
+  code.push_back(0xd7600000u);
+  code.push_back(0x00010326u);               // v_readlane_b32 s0, v38, 1
+  const size_t normal_join = code.size();
+  code.push_back(EncodeSopp(0x02, 0));       // s_branch sample (patched below)
+  const size_t early_out = code.size();
+  code.push_back(0xd7600000u);
+  code.push_back(0x00010326u);               // early_out: v_readlane_b32 s0, v38, 1
+  const size_t sample_word = code.size();
+  code.push_back(0xf09c0708u);
+  code.push_back(0x01600710u);               // sample: image_sample_lz v7, v16, s[0:7], s[44:47]
+  code.push_back(EncodeMubuf0(0x1c, 0, false)); // buffer_store_dword v7, v0, s[16:19]
+  code.push_back(EncodeMubuf1(7, 4, 0));
+  code.push_back(EncodeVopc(0xd5, 128, 10)); // outer latch: v_cmpx_ne_u32 exec, 0, v10
+  const size_t outer_back = code.size();
+  code.push_back(EncodeSopp(0x09, 0));       // s_cbranch_execnz outer (patched below)
+  code.push_back(EncodeSopp(0x01));          // s_endpgm
+  const auto rel32 = [](size_t target, size_t branch) {
+    return static_cast<uint32_t>(static_cast<int32_t>(target) -
+                                 static_cast<int32_t>(branch + 1u));
+  };
+  code[outer_branch] = EncodeSopp(0x08, rel32(sample_word, outer_branch));
+  code[continue_branch] = EncodeSopp(0x09, rel32(latch_word, continue_branch));
+  code[back_branch] = EncodeSopp(0x09, rel32(loop_word, back_branch));
+  code[early_branch + 1u] = EncodeSopp(0x09, rel32(early_out, early_branch + 1u));
+  code[normal_join] = EncodeSopp(0x02, rel32(sample_word, normal_join));
+  code[outer_back] = EncodeSopp(0x09, rel32(outer_header, outer_back));
+
+  Decoder::Program decoded;
+  Decoder::DecodeProgram(code, decoded);
+  auto native_cfg = CFG::BuildGraph(decoded);
+  auto structured = CFG::Structurize(native_cfg);
+  Check(!structured.unsupported, "lane-spill loop did not structurize");
+  ShaderComputeInputInfo compute{};
+  compute.wave_size = 64u;
+  compute.thread_ids_num = 1;
+  compute.threads_num[0] = 64u;
+  compute.threads_num[1] = compute.threads_num[2] = 1u;
+  Frontend::TranslateOptions options{};
+  options.stage = ShaderType::Compute;
+  options.wave_size = 64u;
+  options.user_data_count = 64u;
+  options.input_info.compute = &compute;
+  auto ir = Frontend::TranslateProgram(decoded, structured, options);
+  IR::RewriteToSsa(ir.blocks);
+  const auto simplify = [&] {
+    IR::ConstantPropagationPass(ir.blocks);
+    IR::RemoveIdentities(ir);
+    IR::EliminateDeadCode(ir.blocks);
+  };
+  simplify();
+  const auto read_lane = IR::EliminateReadLane(ir, ir.wave_size);
+  if (read_lane.rewritten_reads != 0u) {
+    simplify();
+  }
+  IR::TrackResources(ir, decoded, native_cfg, options.input_info);
+  Check(ir.resource_tracking_complete && ir.srt_plan_complete &&
+            ir.info.images.size() == 1u && ir.srt_reads.size() == 8u,
+        "structured lane-spill T# did not plan eight SRT reads");
+  const auto *source = TypedDescriptorSource(ir, ir.info.images[0].source);
+  Check(source != nullptr && source->dword_count == 8u &&
+            !source->indirect_descriptor.has_value(),
+        "structured lane-spill T# was not a direct eight-dword source");
+  for (uint32_t dword = 0; dword < 8u; ++dword) {
+    const auto *word = source->dwords[dword].ResolveInstruction();
+    Check(word != nullptr && word->GetOpcode() == IR::ValueOpcode::ReadConst &&
+              word->Arg(1).Resolve() == IR::Value(dword),
+          "structured lane-spill T# dword lost its SRT slot");
+  }
+
+  struct SpillMemory {
+    std::array<uint32_t, 8> descriptor;
+    uint64_t address;
+    uint32_t reads = 0;
+  } memory{{0x20u, 75u << 20u, 3u | (3u << 14u),
+            DstSel(4, 5, 6, 7) | (9u << 28u), 0u, 0u, 0u, 0u},
+           0x11c0u};
+  const auto read = [](void *opaque, uint64_t address, std::span<uint32_t> out) {
+    auto &m = *static_cast<SpillMemory *>(opaque);
+    if (address < m.address || (address - m.address) % 4u != 0u ||
+        (address - m.address) / 4u > m.descriptor.size() ||
+        out.size() > m.descriptor.size() - (address - m.address) / 4u) {
+      return false;
+    }
+    std::copy_n(m.descriptor.begin() + (address - m.address) / 4u, out.size(),
+                out.begin());
+    m.reads += 1u;
+    return true;
+  };
+  auto user_data = ImageTestUserData();
+  user_data[6] = 0x1000u;
+  user_data[7] = 0u;
+  const auto plan = IR::ExtractResourcePlan(ir);
+  FakeGuestMemory fake(read, &memory);
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                         .read_specialization_memory = read};
+  IR::ResourceSnapshot snapshot;
+  IR::ResourceSpecialization specialization;
+  Check(IR::MaterializeResources(plan, runtime, snapshot, specialization) &&
+            memory.reads >= 1u && snapshot.images.size() == 1u &&
+            std::ranges::equal(snapshot.flattened_srt, memory.descriptor),
+        "structured lane-spill T# did not materialize from its SRT reads");
+}
+
 void TestTypedDescriptorRealWideMoveTranslation() {
   const uint32_t shader[] = {
       EncodeSop1(0x04, 0, 20), // s_mov_b64 s[0:1], s[20:21]
@@ -14196,6 +14331,7 @@ int main() {
   TestLogicalAlphaBlendExport();
   TestNewShaderRecompilerPixelDepthOrder();
   TestTypedDescriptorRealWideMoveTranslation();
+  TestStructuredLaneSpillImagePlan();
   TestComputeImageFill();
   TestPatternFill();
   TestGpuProducedWritableDescriptor();

@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 
 #include "common/assert.h"
+#include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -14,6 +15,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <tuple>
 #include <unordered_map>
@@ -409,6 +411,68 @@ private:
 
 enum class ShaderWrites { None, Resource, Address };
 
+bool PlainScalarCode(const Decoder::Operand& operand, uint32_t& code) {
+	if (operand.negate || operand.absolute || operand.dpp) return false;
+	switch (operand.kind) {
+		case Decoder::OperandKind::Sgpr: code = operand.reg; return true;
+		case Decoder::OperandKind::VccLo: code = 106u; return true;
+		case Decoder::OperandKind::VccHi: code = 107u; return true;
+		case Decoder::OperandKind::M0: code = 124u; return true;
+		case Decoder::OperandKind::ExecLo: code = 126u; return true;
+		case Decoder::OperandKind::ExecHi: code = 127u; return true;
+		default: return false;
+	}
+}
+
+bool ScalarLaneOperand(const Decoder::Operand& operand, uint32_t wave_size, uint32_t& lane) {
+	if (wave_size != 32u && wave_size != 64u) return false;
+	if (operand.kind != Decoder::OperandKind::IntegerInlineConstant &&
+	    operand.kind != Decoder::OperandKind::LiteralConstant) {
+		return false;
+	}
+	lane = operand.value % wave_size;
+	return true;
+}
+
+bool WideValuDestination(Decoder::Opcode opcode) {
+	using O = Decoder::Opcode;
+	switch (opcode) {
+		case O::V_CVT_F64_I32:
+		case O::V_CVT_F64_F32:
+		case O::V_CVT_F64_U32:
+		case O::V_FMA_F64:
+		case O::V_ADD_F64:
+		case O::V_MIN_F64:
+		case O::V_MAX_F64:
+		case O::V_MUL_F64:
+		case O::V_RCP_F64:
+		case O::V_TRUNC_F64:
+		case O::V_CEIL_F64:
+		case O::V_FLOOR_F64:
+		case O::V_FRACT_F64: return true;
+		default: return false;
+	}
+}
+
+// Conservative VGPR destination test for native lane-spill provenance: V_WRITELANE writes only
+// its selected lane and is handled by the caller; any other possible write to `reg` stops it.
+bool MayWriteVectorRegister(const Decoder::Instruction& inst, uint32_t reg) {
+	if (inst.opcode == Decoder::Opcode::V_MOVRELD_B32) {
+		return inst.dst.kind == Decoder::OperandKind::Vgpr && reg >= inst.dst.reg;
+	}
+	const bool memory = inst.family == Decoder::Family::MUBUF ||
+	                    inst.family == Decoder::Family::MTBUF ||
+	                    inst.family == Decoder::Family::FLAT ||
+	                    inst.family == Decoder::Family::DS || inst.family == Decoder::Family::MIMG;
+	const uint32_t count = memory ? std::max(inst.data_dwords, 1u)
+	                       : WideValuDestination(inst.opcode) ? 2u : 1u;
+	const auto covers = [reg](const Decoder::Operand& operand, uint32_t width) {
+		return operand.kind == Decoder::OperandKind::Vgpr && reg >= operand.reg &&
+		       reg - operand.reg < width;
+	};
+	return covers(inst.dst, count) || covers(inst.dst2, 1u);
+}
+
 static ShaderWrites ClassifyWrites(const Program& program) {
 	auto writes = ShaderWrites::None;
 	for (const auto* block: program.blocks) {
@@ -654,6 +718,72 @@ private:
 		std::abort();
 	}
 
+	struct NativePosition {
+		uint32_t block;
+		uint32_t before;
+	};
+
+	// V_WRITELANE vX, s_reg, L ... V_READLANE s_reg, vX, L preserves s_reg when every native path
+	// to the read last wrote lane L from that same SGPR, with no full or dynamic write to vX and
+	// no path from entry that missed the spill. Structured skip edges do not enter this proof.
+	bool FollowLaneRestore(uint32_t restore_block, uint32_t restore_pc, uint32_t reg,
+	                       std::vector<NativePosition>& positions) const {
+		const auto restore = std::ranges::lower_bound(m_decoded.instructions, restore_pc, {},
+		                                              &Decoder::Instruction::pc);
+		if (restore == m_decoded.instructions.end() || restore->pc != restore_pc ||
+		    restore->opcode != Decoder::Opcode::V_READLANE_B32 ||
+		    restore->src0.kind != Decoder::OperandKind::Vgpr) {
+			return false;
+		}
+		uint32_t destination = 0;
+		uint32_t lane        = 0;
+		if (!PlainScalarCode(restore->dst, destination) || destination != reg ||
+		    !ScalarLaneOperand(restore->src1, m_program.wave_size, lane)) {
+			return false;
+		}
+		const uint32_t vreg = restore->src0.reg;
+		std::vector<NativePosition> pending {{restore_block, restore_pc}};
+		std::vector<NativePosition> spills;
+		std::set<std::pair<uint32_t, uint32_t>> visited;
+		while (!pending.empty()) {
+			const auto at = pending.back();
+			pending.pop_back();
+			if (!visited.emplace(at.block, at.before).second) continue;
+			const auto& block = m_native_cfg.blocks[at.block];
+			auto inst = std::ranges::lower_bound(m_decoded.instructions,
+			                                     std::min(at.before, block.end_pc), {},
+			                                     &Decoder::Instruction::pc);
+			bool found = false;
+			while (inst != m_decoded.instructions.begin()) {
+				--inst;
+				if (inst->pc < block.start_pc) break;
+				if (inst->opcode == Decoder::Opcode::V_WRITELANE_B32 &&
+				    inst->dst.kind == Decoder::OperandKind::Vgpr && inst->dst.reg == vreg) {
+					uint32_t written_lane = 0;
+					if (!ScalarLaneOperand(inst->src1, m_program.wave_size, written_lane))
+						return false;
+					if (written_lane != lane) continue;
+					uint32_t source = 0;
+					if (!PlainScalarCode(inst->src0, source) || source != reg) {
+						return false;
+					}
+					spills.push_back({at.block, inst->pc});
+					found = true;
+					break;
+				}
+				if (MayWriteVectorRegister(*inst, vreg)) return false;
+			}
+			if (found) continue;
+			if (block.id == m_native_cfg.entry_block || block.predecessors.empty()) return false;
+			for (const auto pred: block.predecessors) {
+				pending.push_back({pred, m_native_cfg.blocks[pred].end_pc});
+			}
+		}
+		if (spills.empty()) return false;
+		positions.insert(positions.end(), spills.begin(), spills.end());
+		return true;
+	}
+
 	Value NativeDescriptorSource(Value value, uint32_t reg, uint32_t use_pc) const {
 		value = value.Resolve();
 		const auto* phi = value.TryInstruction();
@@ -710,9 +840,9 @@ private:
 			return block.start_pc <= use_pc && use_pc < block.end_pc;
 		});
 		if (use == m_native_cfg.blocks.end()) return value;
-		struct Position { uint32_t block; uint32_t before; };
-		std::vector<Position> positions {{use->id, use_pc}};
-		std::vector<bool> reached(m_native_cfg.blocks.size());
+		std::vector<NativePosition> positions {{use->id, use_pc}};
+		std::set<std::pair<uint32_t, uint32_t>> visited;
+		std::set<uint32_t> followed_restores;
 		Value selected;
 		uint32_t selected_pc = UINT32_MAX;
 		const auto select = [&](uint32_t pc) {
@@ -732,22 +862,23 @@ private:
 		while (!positions.empty()) {
 			const auto position = positions.back();
 			positions.pop_back();
+			// A backedge may revisit the use or spill block after a write later than `before`.
+			if (!visited.emplace(position.block, position.before).second) continue;
 			const auto& block = m_native_cfg.blocks[position.block];
-			// A backedge may revisit the use block after a write later than the original use.
-			if (position.before == block.end_pc) {
-				if (reached[block.id]) continue;
-				reached[block.id] = true;
-			}
 			auto write = std::ranges::lower_bound(m_scalar_writes, position.before, {},
-			                                    &Program::ScalarWrite::pc);
+			                                      &Program::ScalarWrite::pc);
 			bool found = false;
 			while (write != m_scalar_writes.begin()) {
 				--write;
 				if (write->pc < block.start_pc) break;
 				if (RegIndex(write->reg) != reg) continue;
-				if (!select(write->pc)) return value;
-				found = true;
-				break;
+				if (select(write->pc) || followed_restores.contains(write->pc) ||
+				    (FollowLaneRestore(block.id, write->pc, reg, positions) &&
+				     followed_restores.insert(write->pc).second)) {
+					found = true;
+					break;
+				}
+				return value;
 			}
 			if (found) continue;
 			if (block.id == m_native_cfg.entry_block && !select(UINT32_MAX)) return value;
