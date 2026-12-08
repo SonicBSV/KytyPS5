@@ -307,6 +307,10 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	QueueBdaSync(vaddr, size);
 }
 
+void BufferCache::ReleaseWriteHold(uint64_t vaddr, uint64_t size) noexcept {
+	m_memory_tracker.ClearWriteHold(vaddr, size);
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	ReadMemoryImpl(vaddr, size, is_write, false);
 }
@@ -522,7 +526,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	    },
 	    [&]() noexcept {
 		    const BufferUpload upload {&buffer, copies.size()};
-		    UploadCopies({&upload, 1}, copies, total_size, true);
+		    UploadCopies({&upload, 1}, copies, total_size, true, is_written);
 	    });
 	if (is_texel_buffer && !is_written) {
 		return SynchronizeBufferFromImage(buffer, vaddr, size);
@@ -532,7 +536,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 
 void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
                                std::span<vk::BufferCopy> copies, uint64_t total_size,
-                               bool trace_obtain) {
+                               bool trace_obtain, bool is_written) {
 	if (copies.empty()) {
 		return;
 	}
@@ -553,6 +557,13 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		Common::DebugCounters::AddFault(FaultCounter::ObtainUploadBatches, 1);
 		Common::DebugCounters::AddFault(FaultCounter::ObtainUploadRegions, copies.size());
 		Common::DebugCounters::AddFault(FaultCounter::ObtainUploadBytes, raw_bytes);
+		if (is_written) {
+			Common::DebugCounters::AddFault(FaultCounter::ObtainWriteUploadBatches, 1);
+			Common::DebugCounters::AddFault(FaultCounter::ObtainWriteUploadBytes, raw_bytes);
+		} else {
+			Common::DebugCounters::AddFault(FaultCounter::ObtainReadUploadBatches, 1);
+			Common::DebugCounters::AddFault(FaultCounter::ObtainReadUploadBytes, raw_bytes);
+		}
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 

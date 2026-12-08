@@ -5,9 +5,11 @@
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/writeHoldSnapshotPool.h"
 
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <utility>
 
@@ -90,8 +92,9 @@ private:
 	static_assert(kWriteHoldFaults < kHoldBit && kWriteHoldUploads < kHoldBit);
 
 public:
-	RegionManager(PageManager& page_manager, uint64_t cpu_addr)
-	    : m_page_manager(page_manager), m_cpu_addr(cpu_addr) {
+	RegionManager(PageManager& page_manager, WriteHoldSnapshotPool& snapshot_pool,
+	              uint64_t cpu_addr)
+	    : m_page_manager(page_manager), m_snapshot_pool(snapshot_pool), m_cpu_addr(cpu_addr) {
 		m_cpu_dirty.Fill();
 	}
 
@@ -134,6 +137,7 @@ public:
 			if (state >= kHoldBit) {
 				state = kHoldBit | kWriteHoldUploads;
 			} else if (++state >= kWriteHoldFaults) {
+				EXIT_IF(m_snapshot_valid.Get(page));
 				state = kHoldBit | kWriteHoldUploads;
 				m_write_held.Set(page);
 				Common::DebugCounters::AddFault(FaultCounter::WriteHoldEntered);
@@ -151,12 +155,14 @@ public:
 			if (m_write_held.Get(page)) {
 				m_write_held.Unset(page);
 				m_write_state[page] = 0;
+				ReleaseSnapshot(page);
 			}
 		}
 	}
 
-	// Read-only upload: held pages are still copied on every bind (CPU writes no longer fault),
-	// stay CPU-dirty, and skip re-arming write watch until their bounded upload budget expires.
+	// Read-only upload: held pages accept silent CPU stores (no write fault), so each bind compares
+	// against the exact byte snapshot of the last upload in this hold episode. Unchanged pages skip
+	// re-sending but still spend their bounded upload budget before write watch is re-armed.
 	template <typename Func>
 	void ForEachReadUploadRange(uint64_t offset, uint64_t size, Func&& func) {
 		using Common::DebugCounters::FaultCounter;
@@ -166,17 +172,43 @@ public:
 		}
 		RegionBits mask(m_cpu_dirty, start, end);
 		RegionBits rewatch(mask, start, end);
+		RegionBits send(mask, start, end);
 		if (m_write_held.Any(start, end)) {
 			for (const auto [first, last]: mask) {
 				for (size_t page = first; page < last; ++page) {
 					if (!m_write_held.Get(page)) {
 						continue;
 					}
+					const auto* src = reinterpret_cast<const uint8_t*>(
+					    m_cpu_addr + page * TRACKER_PAGE_SIZE);
+					if (m_snapshot_valid.Get(page)) {
+						auto* snapshot = m_snapshot_pool.Data(m_snapshot_slot[page]);
+						if (std::memcmp(snapshot, src, TRACKER_PAGE_SIZE) == 0) {
+							send.Unset(page);
+							Common::DebugCounters::AddFault(
+							    FaultCounter::WriteHoldUnchangedPages);
+							Common::DebugCounters::AddFault(
+							    FaultCounter::WriteHoldUnchangedBytes, TRACKER_PAGE_SIZE);
+						} else {
+							std::memcpy(snapshot, src, TRACKER_PAGE_SIZE);
+							Common::DebugCounters::AddFault(FaultCounter::WriteHoldChangedPages);
+						}
+					} else if (const uint32_t slot = m_snapshot_pool.Acquire();
+					           slot != WriteHoldSnapshotPool::kInvalidSlot) {
+						std::memcpy(m_snapshot_pool.Data(slot), src, TRACKER_PAGE_SIZE);
+						m_snapshot_slot[page] = slot;
+						m_snapshot_valid.Set(page);
+						Common::DebugCounters::AddFault(FaultCounter::WriteHoldChangedPages);
+					} else {
+						Common::DebugCounters::AddFault(FaultCounter::WriteHoldNoSnapshot);
+					}
 					auto& state = m_write_state[page];
 					EXIT_IF(state <= kHoldBit);
 					if (--state == kHoldBit) {
-						// This upload synced CPU bytes, so clearing + watching is exact.
+						// Either this bind sends the page or the GPU already holds identical
+						// bytes, so clearing CPU-dirty and re-arming write watch is exact.
 						m_write_held.Unset(page);
+						ReleaseSnapshot(page);
 						state = kWriteHoldFaults - 1;
 						Common::DebugCounters::AddFault(FaultCounter::WriteHoldExpired);
 					} else {
@@ -193,7 +225,7 @@ public:
 			                                (last - first) * TRACKER_PAGE_SIZE);
 		}
 		UpdateProtection<true, false>(rewatch);
-		for (const auto [first, last]: mask) {
+		for (const auto [first, last]: send) {
 			func(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
 	}
@@ -222,6 +254,13 @@ public:
 	TrackingSpinLock lock;
 
 private:
+	void ReleaseSnapshot(size_t page) noexcept {
+		if (m_snapshot_valid.Get(page)) {
+			m_snapshot_pool.Release(m_snapshot_slot[page]);
+			m_snapshot_valid.Unset(page);
+		}
+	}
+
 	// CPU-dirty pages are not write-watched; GPU-dirty pages are read-watched.
 	template <bool track, bool is_read>
 	void UpdateProtection(RegionBits& changed) {
@@ -253,12 +292,15 @@ private:
 		        static_cast<size_t>((offset + size + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE)};
 	}
 
-	PageManager& m_page_manager;
-	uint64_t     m_cpu_addr = 0;
-	RegionBits   m_cpu_dirty;
-	RegionBits   m_gpu_dirty;
-	RegionBits   m_write_held;
+	PageManager&           m_page_manager;
+	WriteHoldSnapshotPool& m_snapshot_pool;
+	uint64_t               m_cpu_addr = 0;
+	RegionBits             m_cpu_dirty;
+	RegionBits             m_gpu_dirty;
+	RegionBits             m_write_held;
+	RegionBits             m_snapshot_valid;
 	std::array<uint16_t, TRACKER_REGION_PAGES> m_write_state {};
+	std::array<uint32_t, TRACKER_REGION_PAGES> m_snapshot_slot {};
 };
 
 } // namespace Libs::Graphics

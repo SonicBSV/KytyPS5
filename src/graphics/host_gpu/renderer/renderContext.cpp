@@ -171,6 +171,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			    Common::DebugCounters::ReadOrigin::Unmap);
 			m_buffer_cache.InvalidateMemory(vaddr, size);
 		}
+		m_buffer_cache.ReleaseWriteHold(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
 		std::lock_guard lock(m_mapped_ranges_mutex);

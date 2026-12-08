@@ -3,7 +3,9 @@
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/backingScalarAccess.h"
+#include "graphics/host_gpu/writeHoldSnapshotPool.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -602,6 +604,281 @@ void TestRepeatedWriteFaultHold() {
 
   tracker.MarkRegionAsCpuModified(address, page_size * 2);
   Release(memory);
+}
+
+void TestWriteHoldUnchangedSkip() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(2);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  for (size_t i = 0; i < page_size * 2; i++) {
+    memory[i] = static_cast<uint8_t>(i * 131u + 7u);
+  }
+  uint32_t ranges = 0;
+  uint32_t flushes = 0;
+  uint64_t bytes = 0;
+  for (uint32_t cycle = 0; cycle < RegionManager::kWriteHoldFaults; cycle++) {
+    UploadReadOnly(tracker, address, page_size * 2, ranges, bytes);
+    FastWriteFault(tracker, address + 16, 16, flushes);
+    FastWriteFault(tracker, address + page_size + 16, 16, flushes);
+  }
+  Check(IsWritable(memory) && IsWritable(memory + page_size) && flushes == 0 &&
+            tracker.WriteHoldSnapshotsInUse() == 0,
+        "two-page hold setup failed or allocated snapshots in the fault path");
+
+  struct Span {
+    uint64_t address;
+    uint64_t size;
+  };
+  const auto upload_spans = [&](uint64_t size) {
+    std::vector<Span> spans;
+    tracker.ForEachUploadRange(
+        address, size, false,
+        [&](uint64_t addr, uint64_t span_bytes) noexcept {
+          spans.push_back({addr, span_bytes});
+        },
+        []() noexcept {});
+    return spans;
+  };
+
+  // First held upload has no snapshot for this hold episode yet: both pages go out coalesced.
+  auto spans = upload_spans(page_size * 2);
+  Check(spans.size() == 1 && spans[0].address == address &&
+            spans[0].size == page_size * 2 &&
+            tracker.WriteHoldSnapshotsInUse() == 2,
+        "first held upload did not snapshot both pages");
+
+  // Re-binds without an intervening CPU write must not re-send held pages, nor touch mprotect.
+  ResetProtectionLog();
+  for (uint32_t repeat = 0; repeat < 8; repeat++) {
+    spans = upload_spans(page_size * 2);
+    Check(spans.empty() && IsWritable(memory) && IsWritable(memory + page_size) &&
+              tracker.IsRegionCpuModified(address, page_size * 2),
+          "unchanged held pages were re-uploaded or lost hold");
+  }
+  Check(g_protection_calls == 0, "unchanged held re-binds issued mprotect calls");
+
+  // A one-byte silent write to the second page uploads only that page, splitting the run.
+  memory[page_size + 2500] ^= 0x5au;
+  spans = upload_spans(page_size * 2);
+  Check(spans.size() == 1 && spans[0].address == address + page_size &&
+            spans[0].size == page_size,
+        "second-page write did not split off the unchanged first page");
+  spans = upload_spans(page_size * 2);
+  Check(spans.empty(), "snapshot did not advance after a changed second-page upload");
+
+  // Same for the first page alone, then both pages coalesced again.
+  memory[17] ^= 0xa5u;
+  spans = upload_spans(page_size * 2);
+  Check(spans.size() == 1 && spans[0].address == address &&
+            spans[0].size == page_size,
+        "first-page write did not split off the unchanged second page");
+  memory[17] ^= 0x11u;
+  memory[page_size + 19] ^= 0x22u;
+  spans = upload_spans(page_size * 2);
+  Check(spans.size() == 1 && spans[0].address == address &&
+            spans[0].size == page_size * 2,
+        "adjacent changed held pages were not coalesced");
+
+  // Binding only an unchanged subset of a held run uploads nothing.
+  spans.clear();
+  tracker.ForEachUploadRange(
+      address, page_size, false,
+      [&](uint64_t addr, uint64_t span_bytes) noexcept {
+        spans.push_back({addr, span_bytes});
+      },
+      []() noexcept {});
+  Check(spans.empty(), "unchanged subrange of a held run was re-uploaded");
+
+  // Unchanged binds still spend the hold budget so an idle page returns to write watch.
+  uint32_t guard = 0;
+  while (tracker.IsRegionCpuModified(address, page_size * 2) &&
+         guard++ < RegionManager::kWriteHoldUploads) {
+    spans = upload_spans(page_size * 2);
+    Check(spans.empty(), "idle tail of hold budget re-uploaded bytes");
+  }
+  Check(!tracker.IsRegionCpuModified(address, page_size * 2) &&
+            Protection(memory) == PAGE_READONLY &&
+            Protection(memory + page_size) == PAGE_READONLY &&
+            tracker.WriteHoldSnapshotsInUse() == 0 &&
+            tracker.WriteHoldSnapshotsPeakInUse() == 2,
+        "unchanged held pages did not expire back to write watch or leaked slots");
+
+  // Re-entry starts a fresh episode even if the CPU wrote back an old byte value.
+  const uint8_t saved = memory[17];
+  memory[17] = saved;
+  FastWriteFault(tracker, address + 17, 1, flushes);
+  spans = upload_spans(page_size);
+  Check(spans.size() == 1 && spans[0].address == address &&
+            spans[0].size == page_size,
+        "re-entered hold reused a stale snapshot across watch episodes");
+  Check(upload_spans(page_size).empty() &&
+            tracker.WriteHoldSnapshotsInUse() == 1 &&
+            tracker.WriteHoldSnapshotsPeakInUse() == 2,
+        "fresh episode did not snapshot or reuse its first upload");
+
+  // GPU takeover invalidates the snapshot: after release and re-entry the first upload is full.
+  MarkGpuModified(tracker, address + 16, 32);
+  Check(tracker.WriteHoldSnapshotsInUse() == 0,
+        "GPU takeover leaked a write-hold snapshot slot");
+  tracker.UnmarkRegionAsGpuModified(address, page_size);
+  for (uint32_t cycle = 0; cycle < RegionManager::kWriteHoldFaults; cycle++) {
+    UploadReadOnly(tracker, address, page_size, ranges, bytes);
+    FastWriteFault(tracker, address + 17, 1, flushes);
+  }
+  spans = upload_spans(page_size);
+  Check(spans.size() == 1 && spans[0].address == address &&
+            spans[0].size == page_size &&
+            tracker.WriteHoldSnapshotsInUse() == 1 &&
+            tracker.WriteHoldSnapshotsPeakInUse() == 2,
+        "hold after GPU takeover trusted a pre-takeover snapshot or leaked slots");
+  MarkGpuModified(tracker, address, page_size * 2);
+  tracker.UnmarkRegionAsGpuModified(address, page_size * 2);
+  Check(tracker.WriteHoldSnapshotsInUse() == 0,
+        "final GPU takeover leaked snapshot slots");
+
+  // Unmap/replace cancels hold without a GPU write: slots drain immediately, CPU dirtiness is
+  // kept, and the next cold bind sends the full page through the normal CopySparseMemory path
+  // and re-arms write watch even when no byte changed.
+  for (uint32_t cycle = 0; cycle < RegionManager::kWriteHoldFaults; cycle++) {
+    UploadReadOnly(tracker, address, page_size, ranges, bytes);
+    FastWriteFault(tracker, address + 17, 1, flushes);
+  }
+  spans = upload_spans(page_size);
+  Check(spans.size() == 1 && tracker.WriteHoldSnapshotsInUse() == 1,
+        "unmap-cancel setup did not seed a held snapshot");
+  tracker.ClearWriteHold(address, page_size);
+  Check(tracker.IsRegionCpuModified(address, page_size) &&
+            tracker.WriteHoldSnapshotsInUse() == 0 &&
+            tracker.WriteHoldSnapshotsPeakInUse() == 2,
+        "unmap hold cancel dropped CPU dirtiness or leaked/grew slots");
+  spans = upload_spans(page_size);
+  Check(spans.size() == 1 && spans[0].address == address &&
+            spans[0].size == page_size &&
+            !tracker.IsRegionCpuModified(address, page_size) &&
+            Protection(memory) == PAGE_READONLY &&
+            tracker.WriteHoldSnapshotsInUse() == 0,
+        "cold bind after unmap hold cancel did not upload and re-arm write watch");
+
+  tracker.MarkRegionAsCpuModified(address, page_size * 2);
+  Release(memory);
+}
+
+void TestWriteHoldSnapshotPool() {
+  using Libs::Graphics::WriteHoldSnapshotPool;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint32_t count = 600; // spans three 256-page chunks
+  constexpr uint32_t released_count = count / 3;
+  WriteHoldSnapshotPool pool;
+  std::vector<uint32_t> slots;
+  slots.reserve(count);
+  for (uint32_t i = 0; i < count; i++) {
+    const uint32_t slot = pool.Acquire();
+    Check(slot != WriteHoldSnapshotPool::kInvalidSlot, "pool failed to grow");
+    slots.push_back(slot);
+    auto *data = pool.Data(slot);
+    std::memset(data, static_cast<int>((i * 37u + 11u) & 0xffu), page_size);
+    std::memcpy(data, &i, sizeof(i));
+  }
+  auto sorted = slots;
+  std::sort(sorted.begin(), sorted.end());
+  Check(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end() &&
+            pool.InUse() == count && pool.PeakInUse() == count,
+        "pool handed out duplicate slots or miscounted");
+  for (uint32_t i = 0; i < count; i++) {
+    const auto *data = pool.Data(slots[i]);
+    uint32_t tag = ~0u;
+    std::memcpy(&tag, data, sizeof(tag));
+    Check(tag == i && data[sizeof(tag)] == ((i * 37u + 11u) & 0xffu) &&
+              data[page_size - 1] == ((i * 37u + 11u) & 0xffu),
+          "pool slots overlap");
+  }
+
+  std::vector<uint32_t> freed;
+  std::vector<uint32_t> kept;
+  for (uint32_t i = 0; i < count; i++) {
+    if (i % 3 == 0) {
+      freed.push_back(slots[i]);
+      pool.Release(slots[i]);
+    } else {
+      kept.push_back(slots[i]);
+    }
+  }
+  Check(pool.InUse() == count - released_count, "pool Release miscounted");
+  std::vector<uint32_t> reacquired;
+  for (uint32_t i = 0; i < released_count; i++) {
+    const uint32_t slot = pool.Acquire();
+    Check(slot != WriteHoldSnapshotPool::kInvalidSlot, "pool failed to reuse");
+    reacquired.push_back(slot);
+  }
+  std::sort(freed.begin(), freed.end());
+  std::sort(reacquired.begin(), reacquired.end());
+  Check(freed == reacquired && pool.InUse() == count &&
+            pool.PeakInUse() == count,
+        "pool did not reuse exact freed slots without growing");
+  for (uint32_t i = 0; i < count; i++) {
+    if (i % 3 != 0) {
+      const auto *data = pool.Data(slots[i]);
+      Check(data[page_size - 1] == ((i * 37u + 11u) & 0xffu),
+            "reusing a freed slot clobbered a live slot");
+    }
+  }
+
+  // Return every slot with a zero claim word in its own cache line (bytes [0..4) belong to
+  // the intrusive freelist while free), then race acquirers: a double-handed slot would be
+  // observed by a second owner claiming the same word while it is nonzero.
+  constexpr size_t claim_offset = 64;
+  for (const uint32_t slot : kept) {
+    pool.Release(slot);
+  }
+  for (const uint32_t slot : reacquired) {
+    pool.Release(slot);
+  }
+  Check(pool.InUse() == 0, "pool did not drain");
+  pool.Release(WriteHoldSnapshotPool::kInvalidSlot);
+  std::array<uint32_t, count> all {};
+  for (uint32_t i = 0; i < count; i++) {
+    all[i] = pool.Acquire();
+    std::memset(pool.Data(all[i]) + claim_offset, 0, sizeof(uint32_t));
+  }
+  for (const uint32_t slot : all) {
+    pool.Release(slot);
+  }
+  std::atomic<bool> go{false};
+  std::atomic<uint32_t> double_hands{0};
+  std::atomic<uint32_t> unexpected_invalid{0};
+  std::vector<std::thread> workers;
+  for (uint32_t t = 0; t < 4; t++) {
+    workers.emplace_back([&] {
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (uint32_t iter = 0; iter < 400; iter++) {
+        const uint32_t slot = pool.Acquire();
+        if (slot == WriteHoldSnapshotPool::kInvalidSlot) {
+          unexpected_invalid.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        auto *word =
+            reinterpret_cast<uint32_t *>(pool.Data(slot) + claim_offset);
+        const uint32_t prev =
+            std::atomic_ref<uint32_t>(*word).exchange(1, std::memory_order_acq_rel);
+        if (prev != 0) {
+          double_hands.fetch_add(1, std::memory_order_relaxed);
+        }
+        std::atomic_ref<uint32_t>(*word).store(0, std::memory_order_release);
+        pool.Release(slot);
+      }
+    });
+  }
+  go.store(true, std::memory_order_release);
+  for (auto &worker : workers) {
+    worker.join();
+  }
+  Check(double_hands.load() == 0 && unexpected_invalid.load() == 0 &&
+            pool.InUse() == 0 && pool.PeakInUse() == count,
+        "concurrent pool acquire/release double-handed or leaked a slot");
 }
 
 void TestWriteHoldGpuTakeover() {
@@ -1402,6 +1679,8 @@ int main(int argc, char **argv) {
   TestCpuDirtyUpload();
   TestCleanUploadPreservesOwnership();
   TestRepeatedWriteFaultHold();
+  TestWriteHoldUnchangedSkip();
+  TestWriteHoldSnapshotPool();
   TestWriteHoldGpuTakeover();
   TestRangeInvalidation();
   TestGpuReacquisitionAfterInvalidation();

@@ -25,8 +25,22 @@ public:
 
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] uint32_t WriteHoldSnapshotsInUse() const noexcept {
+		return m_snapshot_pool.InUse();
+	}
+	[[nodiscard]] uint32_t WriteHoldSnapshotsPeakInUse() const noexcept {
+		return m_snapshot_pool.PeakInUse();
+	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	// Unmap/replace must drop held-page snapshots before the host mapping changes; pages stay
+	// CPU-dirty so any subsequent cold bind uploads through CopySparseMemory and re-arms watch.
+	void ClearWriteHold(uint64_t vaddr, uint64_t size) noexcept {
+		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			std::scoped_lock lock(manager->lock);
+			manager->ClearWriteHold(offset, bytes);
+		});
+	}
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
@@ -140,6 +154,8 @@ private:
 	static void    ValidateRange(uint64_t vaddr, uint64_t size);
 	RegionManager* GetOrCreateRegion(uint64_t index);
 
+	// Declared before m_region_storage so the pool outlives every RegionManager referencing it.
+	WriteHoldSnapshotPool                          m_snapshot_pool;
 	std::unique_ptr<std::atomic<RegionManager*>[]> m_regions;
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;

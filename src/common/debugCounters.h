@@ -150,6 +150,14 @@ enum class FaultCounter {
 	ObtainUploadBytes,   // Unaligned source bytes across those regions
 	ObtainStageNs,       // Staging Map + CopySparseMemory + Commit (or temporary upload buffer)
 	ObtainCmdNs,         // EndRendering + two pipeline barriers + vkCmdCopyBuffer per batch
+	ObtainReadUploadBatches,  // is_written=false batches within ObtainUploadBatches
+	ObtainReadUploadBytes,    // is_written=false bytes within ObtainUploadBytes
+	ObtainWriteUploadBatches, // is_written=true batches within ObtainUploadBatches
+	ObtainWriteUploadBytes,   // is_written=true bytes within ObtainUploadBytes
+	WriteHoldUnchangedPages,  // Held re-binds skipped by exact comparison with the last upload
+	WriteHoldUnchangedBytes,  // Page-aligned bytes not re-sent on those unchanged re-binds
+	WriteHoldChangedPages,    // Held binds that sent bytes (seeded snapshot or byte diff)
+	WriteHoldNoSnapshot,      // Held binds without a pool slot (blind re-upload fallback)
 	Count
 };
 

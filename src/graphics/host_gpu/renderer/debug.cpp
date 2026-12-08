@@ -122,9 +122,10 @@ void report_fault_trace_if_due() {
 	    "next={:.1f} done={} lag={}) publish={:.1f}ms sp={}/{}({:.1f}us) | "
 	    "qsub={}(skip={} empty={} dl/cp/fl/wb/fin/sw/ot={}/{}/{}/{}/{}/{}/{}) "
 	    "cpu mat/fb/rb/ri/cm={:.1f}/{:.1f}/{:.1f}/{:.1f}/{:.1f}ms "
-	    "rb=(ob={:.1f}/{} sy={:.1f} ub={}/{}({:.2f}MiB) st={:.1f} vc={:.1f} "
+	    "rb=(ob={:.1f}/{} sy={:.1f} ub={}/{}({:.2f}MiB r={}b/{:.2f} w={}b/{:.2f}) st={:.1f} vc={:.1f} "
 	    "wm={:.1f}/{} sc={}/{}({:.1f}) ti={:.1f}/{} up={:.1f}) | tex={:.1f}ms heap={:.1f}ms "
-	    "mprotect={}({:.1f}ms) rewatch={}({:.2f}MiB) hold={}/{}/{} | "
+	    "mprotect={}({:.1f}ms) rewatch={}({:.2f}MiB) hold={}/{}/{} skip={}({:.2f}MiB) "
+	    "chg={} nosnap={} | "
 	    "orig f/s/v/i/d/c/n/w/h/t/u/k/x/o="
 	    "{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}\n",
 	    get(FaultCounter::ReadFaults), get(FaultCounter::WriteFaults),
@@ -161,6 +162,10 @@ void report_fault_trace_if_due() {
 	    ms(FaultCounter::ObtainSyncNs), get(FaultCounter::ObtainUploadBatches),
 	    get(FaultCounter::ObtainUploadRegions),
 	    static_cast<double>(get(FaultCounter::ObtainUploadBytes)) / kMiB,
+	    get(FaultCounter::ObtainReadUploadBatches),
+	    static_cast<double>(get(FaultCounter::ObtainReadUploadBytes)) / kMiB,
+	    get(FaultCounter::ObtainWriteUploadBatches),
+	    static_cast<double>(get(FaultCounter::ObtainWriteUploadBytes)) / kMiB,
 	    ms(FaultCounter::ObtainStageNs), ms(FaultCounter::ObtainCmdNs),
 	    ms(FaultCounter::ObtainWriteMarkNs), get(FaultCounter::ObtainWriteMarks),
 	    get(FaultCounter::ObtainStreamHits), get(FaultCounter::ObtainStreamUploads),
@@ -171,7 +176,10 @@ void report_fault_trace_if_due() {
 	    get(FaultCounter::UploadRewatchRanges),
 	    static_cast<double>(get(FaultCounter::UploadRewatchBytes)) / kMiB,
 	    get(FaultCounter::WriteHoldEntered), get(FaultCounter::WriteHoldKept),
-	    get(FaultCounter::WriteHoldExpired), get(FaultCounter::OriginFault),
+	    get(FaultCounter::WriteHoldExpired), get(FaultCounter::WriteHoldUnchangedPages),
+	    static_cast<double>(get(FaultCounter::WriteHoldUnchangedBytes)) / kMiB,
+	    get(FaultCounter::WriteHoldChangedPages), get(FaultCounter::WriteHoldNoSnapshot),
+	    get(FaultCounter::OriginFault),
 	    get(FaultCounter::OriginSpec), get(FaultCounter::OriginVertex),
 	    get(FaultCounter::OriginIndirect), get(FaultCounter::OriginIndirectDispatch),
 	    get(FaultCounter::OriginIndirectDrawCount), get(FaultCounter::OriginNumInstances),

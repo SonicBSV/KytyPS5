@@ -59,6 +59,7 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+	void                   ReleaseWriteHold(uint64_t vaddr, uint64_t size) noexcept;
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Backing-store readers touch no neighboring guest pages, so coalesce a 32-KiB window.
 	void                   ReadExactMemory(uint64_t vaddr, uint64_t size);
@@ -164,7 +165,7 @@ private:
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
-	                  uint64_t total_size, bool trace_obtain = false);
+	                  uint64_t total_size, bool trace_obtain = false, bool is_written = false);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	void ReadMemoryImpl(uint64_t vaddr, uint64_t size, bool is_write, bool exact);
