@@ -550,6 +550,12 @@ add_executable(command_scheduler_tests EXCLUDE_FROM_ALL
 target_link_libraries(command_scheduler_tests common)
 target_include_directories(command_scheduler_tests PRIVATE ${inc_headers})
 
+add_executable(shader_store_format_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ShaderStoreFormatTests.cpp"
+)
+target_link_libraries(shader_store_format_tests PRIVATE fmt::fmt xxhash)
+target_include_directories(shader_store_format_tests PRIVATE ${inc_headers})
+
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/shaderVertexMetadata.cpp"
@@ -851,6 +857,8 @@ if(BUILD_TESTING)
 	add_test(NAME emulator_present_mode_invalid
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --present-mode Invalid)
 	set_tests_properties(emulator_present_mode_invalid PROPERTIES WILL_FAIL TRUE)
+	add_test(NAME emulator_dump_compute_shaders_cli
+	         COMMAND $<TARGET_FILE:kyty_emulator> --help --dump-compute-shaders)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
 	add_test(NAME scalar_provenance COMMAND $<TARGET_FILE:scalar_provenance_tests>)
@@ -858,6 +866,7 @@ if(BUILD_TESTING)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME command_scheduler COMMAND $<TARGET_FILE:command_scheduler_tests>)
+	add_test(NAME shader_store_format COMMAND $<TARGET_FILE:shader_store_format_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
@@ -984,6 +993,7 @@ if(BUILD_TESTING)
 		memory_tracker_tests
 		page_manager_tests
 		command_scheduler_tests
+		shader_store_format_tests
 		build_flags_tests
 		archive_file_tests
 		trophy_system_tests

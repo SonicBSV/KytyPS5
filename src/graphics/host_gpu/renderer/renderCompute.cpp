@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/renderUnlockScope.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -306,6 +307,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	Common::LockGuard lock(m_context.GetMutex());
+	RendererUnlockSlot::Scope unlock_scope(
+	    m_context.GetPipelineCache().GetRenderUnlockSlot(), m_context.GetMutex());
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
@@ -516,6 +519,8 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
 	Common::LockGuard lock(m_context.GetMutex());
+	RendererUnlockSlot::Scope unlock_scope(
+	    m_context.GetPipelineCache().GetRenderUnlockSlot(), m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	const bool args_gpu_dirty =
 	    m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args));

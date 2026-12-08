@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/host_gpu/renderer/renderUnlockScope.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
@@ -22,9 +23,11 @@
 #include <mutex>
 #include <queue>
 #include <span>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -208,6 +211,9 @@ public:
 	                              const DrawTargets& targets);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 
+	// Set via RendererUnlockSlot::Scope only by a dispatch holding RenderContext::GetMutex() once.
+	[[nodiscard]] RendererUnlockSlot& GetRenderUnlockSlot() noexcept { return m_render_unlock; }
+
 private:
 	friend struct PipelineCacheTestAccess;
 
@@ -252,6 +258,9 @@ private:
 	// Modules compiled per stage.
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
 	ProgramKey                             m_lookup_key;
+	// Guest CS hashes already saved as .bin under --dump-compute-shaders / debug dump.
+	std::unordered_set<uint64_t>           m_dumped_cs_binaries;
+	RendererUnlockSlot                     m_render_unlock;
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
@@ -276,7 +285,7 @@ private:
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path);
-	bool LoadRecord(std::span<const uint8_t>& records);
+	bool LoadRecord(std::span<const uint8_t>& records, std::string* stop_reason = nullptr);
 	void StoreModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
 	                 const std::vector<uint32_t>& spirv);
 	void StorePipeline(const GraphicsPipelineKey& key);

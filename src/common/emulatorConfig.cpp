@@ -199,6 +199,10 @@ bool GraphicsDebugDumpEnabled() {
 	return g_config->graphics_debug_dump_enabled;
 }
 
+bool ComputeShaderDumpEnabled() {
+	return ShouldDumpComputeShaderBinary(*g_config);
+}
+
 bool GpuStallTraceEnabled() {
 	return g_config->gpu_stall_trace_enabled;
 }

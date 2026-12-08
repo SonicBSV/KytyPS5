@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderVariantDiff.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -127,8 +128,11 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
 
-void DumpShader(std::span<const uint32_t> words, const std::string& name) {
-	if (!Config::GraphicsDebugDumpEnabled()) {
+void DumpShader(std::span<const uint32_t> words, const std::string& name,
+                bool cs_binary = false) {
+	const bool enabled =
+	    cs_binary ? Config::ComputeShaderDumpEnabled() : Config::GraphicsDebugDumpEnabled();
+	if (!enabled) {
 		return;
 	}
 	const auto path = Config::GetShaderLogFolder() / name;
@@ -255,8 +259,13 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
 	const auto profile = SpirvProfile(m_graphics);
 	options.profile    = &profile;
-	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
-	                                               program.specialization, push_data);
+	ShaderRecompiler::CompileResult result;
+	{
+		// Pure IR->SPIR-V work needs neither guest memory nor renderer state.
+		ScopedRendererUnlock unlock(m_render_unlock);
+		result = ShaderRecompiler::CompileProgram(std::move(translated), options,
+		                                          program.specialization, push_data);
+	}
 	auto info = std::move(result.program).TakeCompiledInfo();
 
 	// The same inputs give the same module id across runs.
@@ -266,6 +275,17 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	                            info.bindings.push_data_start_dword, program.specialization);
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
+	if (key.stage == ShaderType::Compute && !program.modules.empty()) {
+		std::vector<ComputeVariantPrior> priors;
+		priors.reserve(program.modules.size());
+		for (const auto& prior: program.modules) {
+			priors.push_back({prior.info.bindings.push_data_start_dword, &prior.specialization});
+		}
+		PipelineCacheLog("ShaderModule cs variant: cs=0x{:016x} id=0x{:016x} variant={} {}",
+		                 key.hash, id, program.modules.size() + 1,
+		                 DescribeNewComputeVariant(priors, program.specialization,
+		                                           info.bindings.push_data_start_dword));
+	}
 
 	const auto* stage       = ShaderRecompiler::StageName(key.stage);
 	const bool  debug_dump  = graphics_debug_dump_enabled();
@@ -280,8 +300,12 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		                 stage, key.hash, id, result.spirv.size(),
 		                 Config::ShaderValidationEnabled());
 	}
-	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
-	auto vk_module = CompileSPV(result.spirv, m_graphics.device);
+	vk::ShaderModule vk_module {};
+	{
+		ScopedRendererUnlock unlock(m_render_unlock);
+		ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
+		vk_module = CompileSPV(result.spirv, m_graphics.device);
+	}
 	if (stall_trace) {
 		const auto elapsed_ms = ElapsedMs(module_begin);
 		if (debug_dump) {
@@ -360,6 +384,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	m_lookup_key.hash            = params.hash;
 	m_lookup_key.user_data_count = params.user_data_count;
 	BuildStageStaticKey(input_info, m_lookup_key.static_state);
+	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		// Also dump store hits: an Xid-109 CS may have been prewarmed without ever recompiling.
+		if (Config::ComputeShaderDumpEnabled() &&
+		    m_dumped_cs_binaries.insert(params.hash).second) {
+			DumpShader(params.code,
+			           fmt::format("original/CS_{:016x}.bin", params.hash), true);
+		}
+	}
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
@@ -387,8 +419,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
 	ShaderRecompiler::ShaderSource source;
 	if (entry == m_program_cache.end()) {
-		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
-		                                    ShaderRecompiler::StageName(options.stage), params.hash));
+		if (options.stage != ShaderType::Compute) {
+			DumpShader(params.code,
+			           fmt::format("original/{}_{:016x}.bin",
+			                       ShaderRecompiler::StageName(options.stage), params.hash));
+		}
 		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 		if (source.unsupported_call_pc != UINT32_MAX) {
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
@@ -1105,11 +1140,15 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	}
 
 	{
+		// vkCreateComputePipelines can take >1 s on cold NVIDIA variants; only this device-level
+		// call runs without the renderer mutex. Cache maps and CheckpointDriverCache stay locked.
+		ScopedRendererUnlock unlock(m_render_unlock);
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::PipelinesCreated,
 		                                         Common::DebugCounters::Counter::PipelineCreateNs,
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 	}
+	// Runs under the renderer mutex again, paired with Save() on window shutdown.
 	CheckpointDriverCache();
 	if (debug_dump) {
 		PipelineCacheLog("PipelineCreate cs end: id=0x{:016x} elapsed_ms={}", module.id,

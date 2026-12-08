@@ -91,6 +91,8 @@ struct ConfigOptions {
 	bool                   command_buffer_dump_enabled = false;
 	std::filesystem::path  command_buffer_dump_folder  = "_Buffers";
 	bool                   graphics_debug_dump_enabled = false;
+	// Save guest CS .bin images on first lookup without enabling full graphics/IR dumps.
+	bool                   compute_shader_dump_enabled = false;
 	bool                   gpu_stall_trace_enabled     = false;
 	LogDirection           printf_direction            = LogDirection::Silent;
 	std::filesystem::path  printf_output_file          = "_kyty.txt";
@@ -124,6 +126,16 @@ struct ConfigOptions {
 	// Ordinary boots need a non-null argv[0]; --guest-exec supplies the caller's arguments.
 	std::vector<std::string> guest_arguments {""};
 };
+
+// CS guest binaries are small and keyed by guest hash; dump them without enabling SPIR-V/IR,
+// command-stream or render-target dumps (which also disable the on-disk shader store).
+[[nodiscard]] constexpr bool ShouldDumpComputeShaderBinary(const ConfigOptions& cfg) noexcept {
+	return cfg.graphics_debug_dump_enabled || cfg.compute_shader_dump_enabled;
+}
+
+[[nodiscard]] constexpr bool ShouldDumpGraphicsDebugArtifacts(const ConfigOptions& cfg) noexcept {
+	return cfg.graphics_debug_dump_enabled;
+}
 
 void Load(const ConfigOptions& cfg);
 
@@ -173,6 +185,7 @@ bool                  CommandBufferDumpEnabled();
 std::filesystem::path GetCommandBufferDumpFolder();
 
 bool                   GraphicsDebugDumpEnabled();
+bool                   ComputeShaderDumpEnabled();
 bool                   GpuStallTraceEnabled();
 
 LogDirection          GetPrintfDirection();

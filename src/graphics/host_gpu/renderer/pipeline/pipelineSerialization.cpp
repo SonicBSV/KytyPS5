@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderStoreFormat.h"
 
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
@@ -11,16 +12,10 @@
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
+#include <limits>
 #include <ranges>
 #include <xxhash.h>
 #include <zstd.h>
-
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#elif defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 
 // The shader store: a header, then zstd-compressed records of everything a run created first.
 // Records are only appended, so a store cut short by a crash keeps every complete record.
@@ -41,36 +36,12 @@ struct Frame {
 	uint64_t checksum        = 0; // XXH3 of the compressed bytes.
 };
 
-// Changes with every build, so records never meet code that encodes them differently. Zero when
-// the executable cannot be found.
-uint64_t BuildStamp() {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	std::array<wchar_t, 32768> name {};
-	GetModuleFileNameW(nullptr, name.data(), static_cast<DWORD>(name.size()));
-	const std::filesystem::path path = name.data();
-#elif defined(__APPLE__)
-	std::array<char, 4096> name {};
-	auto size = static_cast<uint32_t>(name.size());
-	_NSGetExecutablePath(name.data(), &size);
-	const std::filesystem::path path = name.data();
-#else
-	const std::filesystem::path path = "/proc/self/exe";
-#endif
-	std::error_code error;
-	const auto      time = std::filesystem::last_write_time(path, error).time_since_epoch().count();
-	return error ? 0 : static_cast<uint64_t>(time);
-}
-
-// What every record depends on besides its own fields; empty when the build is unknown.
-std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
-	const auto stamp = BuildStamp();
-	if (stamp == 0) {
-		return {};
-	}
-	Writer header;
-	IoAll(header, stamp, SpirvProfile(graphics),
-	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
-	return std::move(header.bytes);
+// What every record depends on besides its own fields. Independent of the executable's mtime:
+// relinking without a translator/profile change keeps the store valid.
+ShaderStoreHeaderInputs StoreHeaderInputs(const GraphicContext& graphics) {
+	return {.profile = SpirvProfile(graphics),
+	        .max_compute_shared_memory =
+	            graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize};
 }
 
 // Record fields, shared by writing and reading.
@@ -115,7 +86,11 @@ ShaderStoreWriter::ShaderStoreWriter() {
 }
 
 void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
+	EXIT_IF(record.empty() || record.size() > std::numeric_limits<uint32_t>::max());
 	Post([this, record = std::move(record)] {
+		if (m_file.IsInvalid()) {
+			return;
+		}
 		std::vector<uint8_t> bytes(sizeof(Frame) + ZSTD_compressBound(record.size()));
 		const auto size = ZSTD_compress(bytes.data() + sizeof(Frame), bytes.size() - sizeof(Frame),
 		                                record.data(), record.size(), 3);
@@ -141,14 +116,13 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	if (path.empty()) {
 		return;
 	}
-	const auto header = StoreHeader(m_graphics);
-	if (header.empty()) {
-		return;
-	}
-	const auto           start = std::chrono::steady_clock::now();
+	const auto           header       = EncodeShaderStoreHeader(StoreHeaderInputs(m_graphics));
+	const auto           start        = std::chrono::steady_clock::now();
+	const auto           path_text    = Common::PathToString(path);
+	const bool           file_existed = Common::File::IsFileExisting(path);
 	std::vector<uint8_t> bytes;
-	if (Common::File file;
-	    Common::File::IsFileExisting(path) && file.Open(path, Common::File::Mode::Read)) {
+	if (Common::File file; file_existed && file.Open(path, Common::File::Mode::Read)) {
+		EXIT_IF(file.Size() > std::numeric_limits<uint32_t>::max());
 		bytes.resize(file.Size());
 		uint32_t read = 0;
 		file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
@@ -156,15 +130,31 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
-	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
-	    Common::ParallelThreads()));
-	auto       records = std::span<const uint8_t>(bytes);
-	const bool reusable =
-	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
+	    path_text, static_cast<double>(bytes.size()) / 1'000'000.0, Common::ParallelThreads()));
+	const auto check = file_existed
+	                       ? CheckShaderStoreHeader(bytes, StoreHeaderInputs(m_graphics))
+	                       : ShaderStoreHeaderCheck {};
+	const bool reusable = check.Reusable();
+	auto       records  = std::span<const uint8_t>(bytes);
+	size_t     loaded_records = 0;
 	if (reusable) {
-		records = records.subspan(header.size());
-		while (LoadRecord(records)) {
+		records = records.subspan(check.header_size);
+		std::string stop_reason;
+		while (LoadRecord(records, &stop_reason)) {
+			++loaded_records;
 		}
+		if (!records.empty()) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: dropped {} trailing bytes at offset {} after {} records: {}\n",
+			    records.size(), bytes.size() - records.size(), loaded_records, stop_reason));
+		}
+	} else if (file_existed) {
+		Log::WriteToConsoleAndLog(fmt::format("Shader cache: resetting {} ({} bytes): {}\n",
+		                                      path_text, bytes.size(), check.Summary()));
+	} else {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: new store {} (schema={} translator={})\n", path_text,
+		    kShaderStoreSchema, kShaderStoreTranslatorRevision));
 	}
 	// A damaged record ends the store; the records before it stay.
 	m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
@@ -192,35 +182,65 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	if (!m_graphics_pipelines.empty() || !m_compute_pipelines.empty()) {
 		CheckpointDriverCache();
 	}
+	const auto cs_modules = std::ranges::count_if(
+	    modules | std::views::values,
+	    [](const ShaderModule* m) { return m != nullptr && m->info.stage == ShaderType::Compute; });
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: loaded {} programs, {} modules, {} pipelines in {} ms\n",
-	    m_program_cache.size(), modules.size() - 1,
-	    m_graphics_pipelines.size() + m_compute_pipelines.size(),
+	    "Shader cache: loaded {} programs, {} modules ({} CS), {} pipelines ({} CS) from {} "
+	    "records in {} ms\n",
+	    m_program_cache.size(), modules.size() - 1, cs_modules,
+	    m_graphics_pipelines.size() + m_compute_pipelines.size(), m_compute_pipelines.size(),
+	    loaded_records,
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 	                                                          start)
 	        .count()));
 }
 
-bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
+bool PipelineCache::LoadRecord(std::span<const uint8_t>& records, std::string* stop_reason) {
+	const auto stop = [&](std::string reason) {
+		if (stop_reason != nullptr) *stop_reason = std::move(reason);
+		return false;
+	};
+	if (records.empty()) {
+		return stop("end-of-store");
+	}
 	Frame frame;
 	if (records.size() < sizeof(frame)) {
-		return false;
+		return stop(fmt::format("short-frame-header({}B<{}B)", records.size(), sizeof(frame)));
 	}
 	std::memcpy(&frame, records.data(), sizeof(frame));
 	if (records.size() - sizeof(frame) < frame.compressed_size) {
-		return false;
+		return stop(fmt::format("short-frame-payload(have={}B need={}B)",
+		                        records.size() - sizeof(frame), frame.compressed_size));
 	}
 	const auto compressed = records.subspan(sizeof(frame), frame.compressed_size);
-	if (XXH3_64bits(compressed.data(), compressed.size()) != frame.checksum ||
-	    ZSTD_getFrameContentSize(compressed.data(), compressed.size()) != frame.raw_size) {
-		return false;
+	if (XXH3_64bits(compressed.data(), compressed.size()) != frame.checksum) {
+		return stop("frame-checksum");
+	}
+	const auto content_size = ZSTD_getFrameContentSize(compressed.data(), compressed.size());
+	if (content_size != frame.raw_size) {
+		if (content_size == ZSTD_CONTENTSIZE_ERROR) return stop("zstd-frame-header");
+		if (content_size == ZSTD_CONTENTSIZE_UNKNOWN) return stop("zstd-content-size-unknown");
+		return stop(fmt::format("zstd-content-size(frame={} zstd={})", frame.raw_size,
+		                        content_size));
+	}
+	if (frame.raw_size == 0) {
+		return stop("empty-record");
 	}
 	std::vector<uint8_t> raw(frame.raw_size);
-	if (ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size()) {
-		return false;
+	const auto decoded =
+	    ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size());
+	if (decoded != raw.size()) {
+		return stop(ZSTD_isError(decoded)
+		                ? fmt::format("zstd-decompress({})", ZSTD_getErrorName(decoded))
+		                : fmt::format("zstd-decoded-size(got={} want={})", decoded, raw.size()));
 	}
-	Reader     reader {raw};
-	auto       type     = Record::Module;
+	Reader reader {.bytes = raw, .insts = {}, .ok = true};
+	auto   type = Record::Module;
+	const auto incomplete = [&](const char* kind) {
+		return !reader.ok ? stop(fmt::format("truncated-{}-record", kind))
+		                  : stop(fmt::format("trailing-{}-record({}B)", kind, reader.bytes.size()));
+	};
 	const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
 	IoAll(reader, type);
 	switch (type) {
@@ -234,13 +254,24 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			IoModule(reader, module);
 			IoAll(reader, spirv);
 			if (!complete()) {
-				return false;
+				return incomplete("module");
 			}
+			const auto key_stage = key.stage;
+			const auto key_hash  = key.hash;
 			const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
 			if (inserted &&
 			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
 				m_program_cache.erase(program);
-				return false;
+				return stop(fmt::format("bad-resource-plan(stage={} hash=0x{:016x})",
+				                        static_cast<unsigned>(key_stage), key_hash));
+			}
+			if (std::ranges::find(program->second.modules, module.id, &ShaderModule::id) !=
+			    program->second.modules.end()) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "Shader cache: skipping duplicate module id=0x{:016x} stage={} "
+				    "hash=0x{:016x}\n",
+				    module.id, ShaderRecompiler::StageName(module.info.stage), key_hash));
+				break;
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
 			program->second.modules.push_back(std::move(module));
@@ -250,7 +281,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			GraphicsPipelineKey key;
 			reader.Raw(&key, sizeof(key));
 			if (!complete()) {
-				return false;
+				return incomplete("graphics-pipeline");
 			}
 			// WarmUp creates the pipeline once every record is loaded.
 			m_graphics_pipelines.try_emplace(key);
@@ -261,12 +292,12 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			ShaderTessellationInputInfo layout;
 			IoAll(reader, key, layout);
 			if (!complete()) {
-				return false;
+				return incomplete("tessellation-layout");
 			}
 			m_tess_layouts.try_emplace(key, layout);
 			break;
 		}
-		default: return false;
+		default: return stop(fmt::format("unknown-record-type({})", static_cast<unsigned>(type)));
 	}
 	records = records.subspan(sizeof(frame) + compressed.size());
 	return true;

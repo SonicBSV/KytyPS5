@@ -1,9 +1,14 @@
+#include "common/threads.h"
 #include "graphics/host_gpu/renderer/debugOpWindow.h"
+#include "graphics/host_gpu/renderer/renderUnlockScope.h"
 #include "graphics/host_gpu/renderer/spinWaitPolicy.h"
 #include "graphics/host_gpu/renderer/submitPolicy.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <string>
+#include <thread>
 
 using Libs::Graphics::CanSkipEmptyFlush;
 using Libs::Graphics::DebugOpWindow;
@@ -141,17 +146,21 @@ static bool CheckSpinPolicy(unsigned& tested) {
 }
 
 static bool CheckDebugOpWindow(unsigned& tested) {
-  // A stalled tick used to keep only its first 24 ops; a hang near submission end (e.g. hair
-  // resolve before the final fullscreen draw) was lost in the omitted middle.
-  for (const uint32_t total : {0u, 1u, 12u, 13u, 24u, 25u, 103u, 500u}) {
+  // Run 23B hung at op 16 (depthPrePass:Foreground) in a 138-op tick, past the old 12-op head.
+  // Keep 24 head + 40 tail: up to 64 ops stay contiguous, and op 16 is always in the head.
+  for (const uint32_t total : {0u, 1u, 24u, 25u, 64u, 65u, 103u, 138u, 500u}) {
     DebugOpWindow window;
     for (uint32_t i = 0; i < total; ++i) {
       window.Add(std::to_string(i));
     }
     const auto snap = window.Take();
-    if (snap.total != total || snap.head.size() + snap.tail.size() > 24u ||
-        snap.head.size() > 12u || snap.tail.size() > 12u) {
+    if (snap.total != total || snap.head.size() + snap.tail.size() > 64u ||
+        snap.head.size() > 24u || snap.tail.size() > 40u) {
       std::fprintf(stderr, "debug window: bad size for total=%u\n", total);
+      return false;
+    }
+    if (total > 16u && (snap.head.size() <= 16u || snap.head[16] != "16")) {
+      std::fprintf(stderr, "debug window: op 16 missing for total=%u\n", total);
       return false;
     }
     if (total == 0) {
@@ -169,8 +178,8 @@ static bool CheckDebugOpWindow(unsigned& tested) {
         return false;
       }
     }
-    const uint32_t expected_tail_first = total > 24u ? total - 12u : (total > 12u ? 12u : total);
-    const size_t expected_tail = total > 24u ? 12u : (total > 12u ? total - 12u : 0u);
+    const uint32_t expected_tail_first = total > 64u ? total - 40u : (total > 24u ? 24u : total);
+    const size_t expected_tail = total > 64u ? 40u : (total > 24u ? total - 24u : 0u);
     if (snap.tail_first != expected_tail_first || snap.tail.size() != expected_tail ||
         snap.tail_first < snap.head.size()) {
       std::fprintf(stderr, "debug window: bad tail bounds for total=%u (first=%u size=%zu)\n",
@@ -193,6 +202,84 @@ static bool CheckDebugOpWindow(unsigned& tested) {
     }
     ++tested;
   }
+  return true;
+}
+
+static bool CheckRenderUnlockScope(unsigned& tested) {
+  using Libs::Graphics::RendererUnlockSlot;
+  using Libs::Graphics::ScopedRendererUnlock;
+  Common::Mutex render_mutex;
+  Common::Mutex unrelated;
+  RendererUnlockSlot slot;
+  if (slot.Get() != nullptr) {
+    std::fprintf(stderr, "render unlock: default slot is not empty\n");
+    return false;
+  }
+  {
+    // Null slot (direct PipelineCache calls in tests / prewarm) never touches a mutex.
+    ScopedRendererUnlock noop(slot);
+    ++tested;
+  }
+
+  std::atomic<bool> release_entered{false};
+  std::atomic<bool> peer_acquired{false};
+  std::atomic<bool> peer_saw_inside{false};
+  std::atomic<bool> stop_peer{false};
+  std::thread peer([&] {
+    while (!release_entered.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    render_mutex.Lock();
+    peer_saw_inside.store(true, std::memory_order_relaxed);
+    peer_acquired.store(true, std::memory_order_release);
+    while (!stop_peer.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    render_mutex.Unlock();
+  });
+
+  bool ok = true;
+  {
+    Common::LockGuard held(render_mutex);
+    {
+      RendererUnlockSlot::Scope outer(slot, render_mutex);
+      if (slot.Get() != &render_mutex) ok = false;
+      {
+        RendererUnlockSlot::Scope nested(slot, unrelated);
+        if (slot.Get() != &unrelated) ok = false;
+        ++tested;
+      }
+      if (slot.Get() != &render_mutex) ok = false;
+      {
+        ScopedRendererUnlock release(slot);
+        release_entered.store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!peer_acquired.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::yield();
+        }
+        if (!peer_acquired.load(std::memory_order_acquire) ||
+            !peer_saw_inside.load(std::memory_order_relaxed)) {
+          ok = false;
+        }
+        stop_peer.store(true, std::memory_order_release);
+        ++tested;
+      }
+    }
+    if (slot.Get() != nullptr) ok = false;
+    ++tested;
+  }
+  {
+    // Balanced unlock/relock leaves the mutex usable after LockGuard releases it.
+    Common::LockGuard reacquired(render_mutex);
+    ++tested;
+  }
+  peer.join();
+  if (!ok) {
+    std::fprintf(stderr, "render unlock: peer did not enter during release or slot leaked\n");
+    return false;
+  }
+  tested += 2u;
   return true;
 }
 
@@ -233,7 +320,8 @@ int main() {
     tested += 2;
   }
 
-  if (!CheckSpinPolicy(tested) || !CheckDebugOpWindow(tested)) {
+  if (!CheckSpinPolicy(tested) || !CheckDebugOpWindow(tested) ||
+      !CheckRenderUnlockScope(tested)) {
     return 1;
   }
 
